@@ -39,8 +39,11 @@ static constexpr size_t DIM_2 = 2;
 static constexpr size_t DIM_3 = 3;
 
 static constexpr int64_t K_SIZE_128 = 128;
+static constexpr int64_t K_SIZE_256 = 256;
 static constexpr int64_t V_SIZE_128 = 128;
 static constexpr int64_t V_SIZE_256 = 256;
+static constexpr int64_t V_SIZE_512 = 512;
+static constexpr int64_t V_BLOCK_128 = 128;
 static constexpr int64_t CHUNK_SIZE_64 = 64;
 static constexpr int64_t CHUNK_SIZE_128 = 128;
 static constexpr int64_t CHUNK_INDICES_PAIR = 2;
@@ -337,7 +340,8 @@ private:
         tiling_.T = static_cast<int64_t>(qShape.GetDim(DIM_2));
         tiling_.K = static_cast<int64_t>(qShape.GetDim(DIM_3));
         tiling_.HV = static_cast<int64_t>(dvShape.GetDim(DIM_1));
-        tiling_.V = static_cast<int64_t>(dvShape.GetDim(DIM_3));
+        const int64_t physicalV = static_cast<int64_t>(dvShape.GetDim(DIM_3));
+        tiling_.VStride = physicalV;
         tiling_.scale = static_cast<float>(ctx_.scale);
 
         if (CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME,
@@ -393,10 +397,19 @@ private:
         }
         tiling_.useExp2 = ctx_.useExp2 ? 1 : 0;
 
-        if (tiling_.K != K_SIZE_128) {
-            return ge::GRAPH_FAILED;
-        }
-        if (tiling_.V != V_SIZE_128 && tiling_.V != V_SIZE_256) {
+        if (tiling_.K == K_SIZE_128) {
+            if (physicalV != V_SIZE_128 && physicalV != V_SIZE_256) {
+                return ge::GRAPH_FAILED;
+            }
+            // The original path processes the full V dimension in one task.
+            tiling_.V = physicalV;
+            tiling_.vBlockCount = 1;
+        } else if (tiling_.K == K_SIZE_256 && physicalV == V_SIZE_512) {
+            // K=256 needs a 128-wide V tile so L0C (K_DIM x V_DIM) stays at
+            // 128 KiB and the L1 workspace fits the 512 KiB budget.
+            tiling_.V = V_BLOCK_128;
+            tiling_.vBlockCount = V_SIZE_512 / V_BLOCK_128;
+        } else {
             return ge::GRAPH_FAILED;
         }
 
@@ -450,7 +463,7 @@ private:
         tiling_.headsPerTask = std::min(
             HEADS_PER_TASK, CeilDiv(totalHeadTaskNum, static_cast<int64_t>(maxBlockDim)));
         tiling_.headWindowNum = CeilDiv(tiling_.HV, tiling_.headsPerTask);
-        tiling_.taskNum = tiling_.seqNum * tiling_.headWindowNum;
+        tiling_.taskNum = tiling_.seqNum * tiling_.headWindowNum * tiling_.vBlockCount;
         const int64_t targetTaskPerCore = std::min(
             MAX_TASKS_PER_CORE, CeilDiv(tiling_.taskNum, static_cast<int64_t>(maxBlockDim)));
         blockDim_ = std::min(
@@ -464,7 +477,7 @@ private:
             const uint64_t dh0Elems =
                 static_cast<uint64_t>(tiling_.B) * static_cast<uint64_t>(tiling_.HV) *
                 static_cast<uint64_t>(tiling_.totalChunkNum) * static_cast<uint64_t>(tiling_.K) *
-                static_cast<uint64_t>(tiling_.V);
+                static_cast<uint64_t>(tiling_.VStride);
             const uint64_t dh0Bytes = dh0Elems * qSize;
             if (dh0Bytes > 0) {
                 const uint64_t maxVecCoreNum =
@@ -522,7 +535,8 @@ private:
         using namespace GDN;
         tilingKey_ = GET_TPL_TILING_KEY(
             static_cast<uint64_t>(DtypeKey(ctx_.qDataType)), static_cast<uint64_t>(DtypeKey(ctx_.gDataType)),
-            static_cast<uint64_t>(tiling_.V), static_cast<uint64_t>(ctx_.hasGk ? 1 : 0));
+            static_cast<uint64_t>(tiling_.K), static_cast<uint64_t>(tiling_.V),
+            static_cast<uint64_t>(ctx_.hasGk ? 1 : 0));
         return ge::GRAPH_SUCCESS;
     }
 

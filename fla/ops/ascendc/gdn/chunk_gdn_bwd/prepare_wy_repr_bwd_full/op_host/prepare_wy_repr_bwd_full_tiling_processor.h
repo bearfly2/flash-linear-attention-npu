@@ -56,6 +56,7 @@ static constexpr int64_t CHUNK_SIZE_64 = 64;
 static constexpr int64_t CHUNK_SIZE_128 = 128;
 static constexpr int64_t V_DIM_128 = 128;
 static constexpr int64_t V_DIM_256 = 256;
+static constexpr int64_t V_DIM_512 = 512;
 static constexpr int64_t VAR_LEN_B_DIM_1 = 1;
 
 static constexpr int64_t PREPARE_WY_REPR_BWD_FULL_DTYPE_FP16 = 0;
@@ -352,10 +353,14 @@ public:
         tiling_.K = static_cast<int64_t>(kStorageShape.GetDim(DIM_3));
         tiling_.V = static_cast<int64_t>(vStorageShape.GetDim(DIM_3));
 
-        OP_CHECK_IF(tiling_.V != V_DIM_128 && tiling_.V != V_DIM_256,
+        OP_CHECK_IF(tiling_.V != V_DIM_128 && tiling_.V != V_DIM_256 && tiling_.V != V_DIM_512,
                     OP_LOGE(ctx_.nodeName,
-                            "Check value dim V failed: only %ld or %ld is supported, but get %ld.", V_DIM_128,
-                            V_DIM_256, tiling_.V),
+                            "Check value dim V failed: only 128, 256 or 512 is supported, but get %ld.",
+                            tiling_.V),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(tiling_.V == V_DIM_512 && ctx_.chunkSize != CHUNK_SIZE_64,
+                    OP_LOGE(ctx_.nodeName,
+                            "V=512 currently requires chunk_size=64, but get %ld.", ctx_.chunkSize),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(ctx_.chunkSize != CHUNK_SIZE_64 && ctx_.chunkSize != CHUNK_SIZE_128,
                     OP_LOGE(ctx_.nodeName,

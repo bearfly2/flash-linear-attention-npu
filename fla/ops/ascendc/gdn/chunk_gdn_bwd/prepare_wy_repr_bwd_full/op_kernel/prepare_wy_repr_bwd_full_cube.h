@@ -40,7 +40,9 @@ namespace Catlass::Gemm::Kernel {
 
 // Template for Matmul kernel. Compute C = A * B
 template <class ArchTag_, class L1TileShape_, class L0TileShape_, class L1TileShapeDvb_, class L0TileShapeDvb_,
-          class TileCopyDk_, class TileCopyDkb_, class TileCopyDkbg_, class TileCopyDvb_, class TileCopyKKT_>
+          class L1TileShapeKKT_ = L1TileShape_, class L0TileShapeKKT_ = L0TileShape_,
+          class TileCopyDk_ = void, class TileCopyDkb_ = void, class TileCopyDkbg_ = void,
+          class TileCopyDvb_ = void, class TileCopyKKT_ = void>
 class PrepareWyReprBwdFullTla {
 public:
     using ArchTag = ArchTag_;
@@ -48,6 +50,8 @@ public:
     using L0TileShape = L0TileShape_;
     using L1TileShapeDvb = L1TileShapeDvb_;
     using L0TileShapeDvb = L0TileShapeDvb_;
+    using L1TileShapeKKT = L1TileShapeKKT_;
+    using L0TileShapeKKT = L0TileShapeKKT_;
     using TileCopyDk = TileCopyDk_;
     using TileCopyDkb = TileCopyDkb_;
     using TileCopyDkbg = TileCopyDkbg_;
@@ -124,6 +128,9 @@ public:
     static constexpr uint32_t TILE_M_DVB = tla::get<0>(L0TileShapeDvb{});
     static constexpr uint32_t TILE_N_DVB = tla::get<1>(L0TileShapeDvb{});
     static constexpr uint32_t TILE_K_DVB = tla::get<2>(L0TileShapeDvb{});
+    static constexpr uint32_t TILE_M_KKT = tla::get<0>(L0TileShapeKKT{});
+    static constexpr uint32_t TILE_N_KKT = tla::get<1>(L0TileShapeKKT{});
+    static constexpr uint32_t TILE_K_KKT = tla::get<2>(L0TileShapeKKT{});
     static constexpr auto L1A_LAYOUT_DK =
         tla::MakeLayout<ElementDA, LayoutTagL1A_DK>(tla::Int<TILE_M>{}, tla::Int<TILE_K>{});
     static constexpr auto L1B_LAYOUT_DK =
@@ -141,9 +148,9 @@ public:
     static constexpr auto L1B_LAYOUT_Dvb =
         tla::MakeLayout<ElementDu, LayoutTagL1B_Dvb>(tla::Int<TILE_K_DVB>{}, tla::Int<TILE_N_DVB>{});
     static constexpr auto L1A_LAYOUT_KKT =
-        tla::MakeLayout<ElementK, LayoutTagL1A_KKT>(tla::Int<TILE_M>{}, tla::Int<TILE_K>{});
+        tla::MakeLayout<ElementK, LayoutTagL1A_KKT>(tla::Int<TILE_M_KKT>{}, tla::Int<TILE_K_KKT>{});
     static constexpr auto L1B_LAYOUT_KKT =
-        tla::MakeLayout<ElementKT, LayoutTagL1B_KKT>(tla::Int<TILE_K>{}, tla::Int<TILE_N>{});
+        tla::MakeLayout<ElementKT, LayoutTagL1B_KKT>(tla::Int<TILE_K_KKT>{}, tla::Int<TILE_N_KKT>{});
 
     static constexpr uint32_t L1A_TILE_SIZE_DK = TILE_M * TILE_K * sizeof(ElementDA);
     static constexpr uint32_t L1B_TILE_SIZE_DK = TILE_K * TILE_N * sizeof(ElementKbeta);
@@ -153,8 +160,8 @@ public:
     static constexpr uint32_t L1B_TILE_SIZE_Dkbg = TILE_K * TILE_N * sizeof(ElementDw);
     static constexpr uint32_t L1A_TILE_SIZE_Dvb = TILE_M_DVB * TILE_K_DVB * sizeof(ElementAT);
     static constexpr uint32_t L1B_TILE_SIZE_Dvb = TILE_K_DVB * TILE_N_DVB * sizeof(ElementDu);
-    static constexpr uint32_t L1A_TILE_SIZE_KKT = TILE_M * TILE_K * sizeof(ElementK);
-    static constexpr uint32_t L1B_TILE_SIZE_KKT = TILE_K * TILE_N * sizeof(ElementKT);
+    static constexpr uint32_t L1A_TILE_SIZE_KKT = TILE_M_KKT * TILE_K_KKT * sizeof(ElementK);
+    static constexpr uint32_t L1B_TILE_SIZE_KKT = TILE_K_KKT * TILE_N_KKT * sizeof(ElementKT);
 
     using TileMmadDK = Tile::TileMmadTla<ArchTag, ElementDA, LayoutTagL1A_DK>;
     using TileMmadDkb = Tile::TileMmadTla<ArchTag, ElementDAT, LayoutTagL1A_Dkb>;
@@ -796,7 +803,8 @@ public:
     __aicore__ inline void Init(const PrepareWyReprBwdFullTilingData &tiling);
 
 private:
-    template <class L1TileShape, class L0TileShape, class L1TileShapeDvb, class L0TileShapeDvb>
+    template <class L1TileShape, class L0TileShape, class L1TileShapeDvb, class L0TileShapeDvb,
+              class L1TileShapeKKT, class L0TileShapeKKT>
     __aicore__ inline void ProcessImpl();
 
     uint64_t B = 0;
@@ -861,17 +869,29 @@ __aicore__ void inline PrepareWyReprBwdFullProcess<kType, betaType>::Init(const 
 template <typename kType, typename betaType>
 __aicore__ void inline PrepareWyReprBwdFullProcess<kType, betaType>::Process()
 {
-    if (V == 256) {
+    if (V == 512) {
+        // K=256/V=512: widen the K-output GEMMs to 256 columns and the Dvb
+        // GEMM to 512 columns; KKT keeps a 256-wide reduction tile. This is
+        // valid for the supported chunk=64 path (L0C fits 64x512 fp32).
+        ProcessImpl<Shape<_128, _256, _64>, Shape<_128, _256, _64>,
+                    Shape<_128, _512, _64>, Shape<_128, _512, _64>,
+                    Shape<_128, _128, _256>, Shape<_128, _128, _256>>();
+    } else if (V == 256) {
         ProcessImpl<Shape<_128, _128, _256>, Shape<_128, _128, _128>, Shape<_128, _256, _256>,
-                    Shape<_128, _256, _128>>();
+                    Shape<_128, _256, _128>, Shape<_128, _128, _256>, Shape<_128, _128, _128>>();
+    } else if (K == 256) {
+        ProcessImpl<Shape<_128, _256, _64>, Shape<_128, _256, _64>,
+                    Shape<_128, _128, _64>, Shape<_128, _128, _64>,
+                    Shape<_128, _128, _256>, Shape<_128, _128, _256>>();
     } else {
         ProcessImpl<Shape<_128, _128, _256>, Shape<_128, _128, _128>, Shape<_128, _128, _256>,
-                    Shape<_128, _128, _128>>();
+                    Shape<_128, _128, _128>, Shape<_128, _128, _256>, Shape<_128, _128, _128>>();
     }
 }
 
 template <typename kType, typename betaType>
-template <class L1TileShape, class L0TileShape, class L1TileShapeDvb, class L0TileShapeDvb>
+template <class L1TileShape, class L0TileShape, class L1TileShapeDvb, class L0TileShapeDvb,
+          class L1TileShapeKKT, class L0TileShapeKKT>
 __aicore__ void inline PrepareWyReprBwdFullProcess<kType, betaType>::ProcessImpl()
 {
     // GM tensor layouts used by tile_mmad.  A and dA have both row-major and
@@ -974,6 +994,7 @@ __aicore__ void inline PrepareWyReprBwdFullProcess<kType, betaType>::ProcessImpl
     // kernel level
     using MatmulKernel =
         Gemm::Kernel::PrepareWyReprBwdFullTla<ArchTag, L1TileShape, L0TileShape, L1TileShapeDvb, L0TileShapeDvb,
+                                              L1TileShapeKKT, L0TileShapeKKT,
                                               TileCopyDk, TileCopyDkb, TileCopyDkbg, TileCopyDvb, TileCopyKKT>;
 
     MatmulKernel kernel;

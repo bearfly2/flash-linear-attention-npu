@@ -528,6 +528,10 @@ __aicore__ inline void ChunkBwdDqkwgCubeProcess<DataType, GType>::Process()
     using DispatchPolicy = Gemm::MmadPingpong<ArchTag, true>;
     using L1TileShape = tla::Shape<_128, _128, _256>;
     using L0TileShape = tla::Shape<_128, _128, _128>;
+    // K=256 output-width GEMMs (Part1/4/5/6/7) need a 256-wide N tile.
+    // The K tile is reduced to 64 to keep the 128x256 FP32 L0C tile inside L0C.
+    using L1TileShapeK = tla::Shape<_128, _256, _64>;
+    using L0TileShapeK = tla::Shape<_128, _256, _64>;
 
     // V=256 makes Part1/3/4/5 use a 256-wide reduction dimension. TileGemmDirect is a single
     // 128-wide tile, so keep the fast direct path for V<=128 and use the tiled CATLASS path only
@@ -560,9 +564,37 @@ __aicore__ inline void ChunkBwdDqkwgCubeProcess<DataType, GType>::Process()
                                                              LayoutRowMajor, DataType, LayoutRowMajor>;
     using BlockMmadPart7Tiled = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShape, L0TileShape, DataType, DataType,
                                                           DataType, void, TileCopyPart7Tiled>;
+
+    // K=256/V=512: Parts 1/4/5/6/7 produce a K-wide (256) output. Use the
+    // 128x256 N tile for those, while Parts 2/3 keep the 128x128 N tile.
+    using BlockMmadPart1K256 = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeK, L0TileShapeK, DataType, DataType,
+                                                         DataType, void, TileCopyPart1Tiled>;
+    using BlockMmadPart4K256 = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeK, L0TileShapeK, DataType, DataType,
+                                                         DataType, void, TileCopyPart4Tiled>;
+    using BlockMmadPart5K256 = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeK, L0TileShapeK, DataType, DataType,
+                                                         DataType, void, TileCopyPart5Tiled>;
+    using BlockMmadPart6K256 = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeK, L0TileShapeK, DataType, DataType,
+                                                         DataType, void, TileCopyPart6Tiled>;
+    using BlockMmadPart7K256 = Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeK, L0TileShapeK, DataType, DataType,
+                                                         DataType, void, TileCopyPart7Tiled>;
+    using MatmulKernelTiledK256 =
+        Kernel::ChunkBwdDqkwgTla<BlockMmadPart1K256, BlockMmadPart2Tiled, BlockMmadPart3Tiled, BlockMmadPart4K256,
+                                 BlockMmadPart5K256, BlockMmadPart6K256, BlockMmadPart7K256>;
+
     using MatmulKernelTiled =
         Kernel::ChunkBwdDqkwgTla<BlockMmadPart1Tiled, BlockMmadPart2Tiled, BlockMmadPart3Tiled, BlockMmadPart4Tiled,
                                  BlockMmadPart5Tiled, BlockMmadPart6Tiled, BlockMmadPart7Tiled>;
+
+    if (K == 256) {
+        MatmulKernelTiledK256 kernel;
+        typename MatmulKernelTiledK256::Params params(ptrQ, ptrK, ptrV, ptrH, ptrDo, ptrDh, ptrDv, ptrCuSeqLen,
+                                                      ptrChunkIndices, ptrDq, ptrDk, ptrDw, ptrWorkspace, B, HV, HK, T, K,
+                                                      V, BT, numChunks, n_ratio, isVarLen, wsMm3Offset, wsMm4Offset,
+                                                      wsMm6Offset, wsMm5Offset, wsMm7Offset, wsDsTempOffset);
+        params.aicCoreNum = aicCoreNum;
+        kernel(params);
+        return;
+    }
 
     MatmulKernelTiled kernel;
     typename MatmulKernelTiled::Params params(ptrQ, ptrK, ptrV, ptrH, ptrDo, ptrDh, ptrDv, ptrCuSeqLen,

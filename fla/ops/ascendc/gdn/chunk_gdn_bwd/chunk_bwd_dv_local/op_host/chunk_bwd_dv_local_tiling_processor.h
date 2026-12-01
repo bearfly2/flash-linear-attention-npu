@@ -52,8 +52,10 @@ static constexpr int64_t CHUNK_SIZE_128 = 128;
 static constexpr int64_t CHUNK_INDICES_DIM_1_SIZE = 2;
 
 static constexpr int64_t K_SIZE_128 = 128;
+static constexpr int64_t K_SIZE_256 = 256;
 static constexpr int64_t V_SIZE_128 = 128;
 static constexpr int64_t V_SIZE_256 = 256;
+static constexpr int64_t V_SIZE_512 = 512;
 static constexpr int64_t P1_SLOT_NUM = 3;
 
 static constexpr const char *const INPUT_Q_NAME = "q";
@@ -192,13 +194,15 @@ public:
 
         OP_LOGI(ctx_.nodeName, "=== K/V dimension check: K=%ld, V=%ld", tiling_.k, tiling_.v);
         OP_LOGI(ctx_.nodeName, "=== GVA check: hQk=%ld, hDo=%ld, hRatio=%ld", tiling_.hQk, tiling_.hDo, tiling_.hRatio);
-        OP_CHECK_IF(tiling_.k != K_SIZE_128,
+        OP_CHECK_IF(tiling_.k != K_SIZE_128 && tiling_.k != K_SIZE_256,
                     OP_LOGE(ctx_.nodeName,
-                            "Check input k shape failed, the k dimension should be 128, but get %ld.", tiling_.k),
+                            "Check input k shape failed, the k dimension should be 128 or 256, but get %ld.",
+                            tiling_.k),
                     return ge::GRAPH_FAILED);
-        OP_CHECK_IF(tiling_.v != V_SIZE_128 && tiling_.v != V_SIZE_256,
+        OP_CHECK_IF(tiling_.v != V_SIZE_128 && tiling_.v != V_SIZE_256 && tiling_.v != V_SIZE_512,
                     OP_LOGE(ctx_.nodeName,
-                            "Check input v shape failed, the v dimension should be 128 or 256, but get %ld.", tiling_.v),
+                            "Check input v shape failed, the v dimension should be 128, 256 or 512, but get %ld.",
+                            tiling_.v),
                     return ge::GRAPH_FAILED);
 
         tiling_.scale = static_cast<float>(ctx_.scale);

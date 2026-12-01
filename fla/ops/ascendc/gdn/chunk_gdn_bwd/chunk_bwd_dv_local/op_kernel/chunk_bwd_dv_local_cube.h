@@ -123,8 +123,12 @@ __aicore__ inline void ChunkBwdDvLocalCube<QKVT, GT, Strategy, V>::Process()
     using ElementB = QKVT;
     using ElementC = QKVT;
     Catlass::Arch::Resource<ArchTag> resource;
-    using L1TileShapeV = typename std::conditional<V == 128, Shape<_128, _128, _128>, Shape<_128, _256, _64>>::type;
-    using L0TileShapeV = typename std::conditional<V == 128, Shape<_128, _128, _128>, Shape<_128, _256, _64>>::type;
+    using L1TileShapeV = typename std::conditional<
+        V == 128, Shape<_128, _128, _128>,
+        typename std::conditional<V == 256, Shape<_128, _256, _64>, Shape<_128, _128, _128>>::type>::type;
+    using L0TileShapeV = typename std::conditional<
+        V == 128, Shape<_128, _128, _128>,
+        typename std::conditional<V == 256, Shape<_128, _256, _64>, Shape<_128, _128, _128>>::type>::type;
     using LayoutTagA = Catlass::layout::RowMajor;
     using LayoutTagB = Catlass::layout::ColumnMajor;
     using LayoutTagC = Catlass::layout::RowMajor;
@@ -185,13 +189,35 @@ __aicore__ inline void ChunkBwdDvLocalCube<QKVT, GT, Strategy, V>::Process()
                         auto tensorC_V =
                             tla::MakeTensor(dVGm[curBatchId * H_do * T * V + doHead * T * V + indexResult.curTokenId * V],
                                             layoutC_V, Catlass::Arch::PositionGM{});
-                        auto tensorBlockA_V =
-                            GetTile(tensorA_V, tla::MakeCoord(0, 0), tla::MakeShape(actualBlockShapeV.m(), actualBlockShapeV.k()));
-                        auto tensorBlockB_V =
-                            GetTile(tensorB_V, tla::MakeCoord(0, 0), tla::MakeShape(actualBlockShapeV.k(), actualBlockShapeV.n()));
-                        auto tensorBlockC_V =
-                            GetTile(tensorC_V, tla::MakeCoord(0, 0), tla::MakeShape(actualBlockShapeV.m(), actualBlockShapeV.n()));
-                        blockMmadV(tensorBlockA_V, tensorBlockB_V, tensorBlockC_V, actualBlockShapeV);
+                        if constexpr (V == 512) {
+                            // The V GEMM runs with a 128-wide N tile; walk the
+                            // physical V=512 dimension in four slices.
+                            for (int64_t vOffset = 0; vOffset < V; vOffset += 128) {
+                                auto tensorBlockA_V = GetTile(
+                                    tensorA_V, tla::MakeCoord(0, 0),
+                                    tla::MakeShape(actualBlockShapeV.m(), actualBlockShapeV.k()));
+                                auto tensorBlockB_V = GetTile(
+                                    tensorB_V, tla::MakeCoord(0, vOffset),
+                                    tla::MakeShape(actualBlockShapeV.k(), 128));
+                                auto tensorBlockC_V = GetTile(
+                                    tensorC_V, tla::MakeCoord(0, vOffset),
+                                    tla::MakeShape(actualBlockShapeV.m(), 128));
+                                Catlass::GemmCoord actualShapeVSlice{actualBlockShapeV.m(), 128U,
+                                                                     actualBlockShapeV.k()};
+                                blockMmadV(tensorBlockA_V, tensorBlockB_V, tensorBlockC_V, actualShapeVSlice);
+                            }
+                        } else {
+                            auto tensorBlockA_V = GetTile(
+                                tensorA_V, tla::MakeCoord(0, 0),
+                                tla::MakeShape(actualBlockShapeV.m(), actualBlockShapeV.k()));
+                            auto tensorBlockB_V = GetTile(
+                                tensorB_V, tla::MakeCoord(0, 0),
+                                tla::MakeShape(actualBlockShapeV.k(), actualBlockShapeV.n()));
+                            auto tensorBlockC_V = GetTile(
+                                tensorC_V, tla::MakeCoord(0, 0),
+                                tla::MakeShape(actualBlockShapeV.m(), actualBlockShapeV.n()));
+                            blockMmadV(tensorBlockA_V, tensorBlockB_V, tensorBlockC_V, actualBlockShapeV);
+                        }
                     }
                 }
             }

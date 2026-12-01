@@ -58,6 +58,33 @@ private:
     __aicore__ inline void ProcessDVector(uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT); // 原 Part5 + Part7 (dk 最终 + dg 最终)
     __aicore__ inline void ProcessDVectorForGva(uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT); // 原 Part5 + Part7 (dk 最终 + dg 最终) (GVA)
 
+    // K=256/V=512 non-GVA path: process the K dimension in 64-wide blocks.
+    __aicore__ inline void ProcessAVectorK256(uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT);
+    __aicore__ inline void ProcessCVectorK256(uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT);
+    __aicore__ inline void ProcessDVectorK256(uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT);
+
+    __aicore__ inline void CopyRowsIn(const GlobalTensor<DataType> &src, LocalTensor<DataType> dst,
+                                      uint64_t baseOffset, uint32_t rows, uint32_t rowElems, uint64_t rowStride)
+    {
+        for (uint32_t r = 0; r < rows; ++r) {
+            DataCopy(dst[r * rowElems], src[baseOffset + static_cast<uint64_t>(r) * rowStride], rowElems);
+        }
+    }
+
+    __aicore__ inline void CopyRowsOut(GlobalTensor<DataType> &dst, LocalTensor<DataType> src,
+                                       uint64_t baseOffset, uint32_t rows, uint32_t rowElems, uint64_t rowStride)
+    {
+        for (uint32_t r = 0; r < rows; ++r) {
+            DataCopy(dst[baseOffset + static_cast<uint64_t>(r) * rowStride], src[r * rowElems], rowElems);
+        }
+    }
+
+    __aicore__ inline void RowSumFp32(const LocalTensor<float> &dst, const LocalTensor<float> &src,
+                                      uint32_t rows, uint32_t cols)
+    {
+        WholeReduceSum(dst, src, cols, rows, 1, 1, cols / 8);
+    }
+
     // mul1 一个 row-half 的计算 (= A 的 Part2 per-head 内核, 输出 fp32 到 outFp32[half] )。
     // A (小 case) 调它后 cast+写 GM; B (大 case) 调它两次 (两个 row-half) 后直接乘 ds, 省掉 mul1 GM 往返。
     __aicore__ inline void ComputeMul1HalfFp32(const LocalTensor<float> &outFp32, const LocalTensor<float> &tensorMaskA,
@@ -114,6 +141,8 @@ private:
     uint64_t wsDsTempOffset;
     uint64_t wsDgLastOffset;
     int BUFFER_NUM = 1;
+    bool k256Mode = false;
+    static constexpr uint32_t K_BLOCK_256 = 64;
 
     // Pipeline
     TPipe *pipe = nullptr;
@@ -140,6 +169,11 @@ private:
     TBuf<TPosition::VECCALC> calcBuf2; // 辅助计算缓冲区 (fp32)
     TBuf<TPosition::VECCALC> maskBuf;  // A_vector mask
     TBuf<TPosition::VECCALC> dgBuf;    // dg 值缓冲区
+    // K=256/V=512 的 K-block 计算缓冲（每块 BT x 64 个 fp32）
+    TBuf<TPosition::VECCALC> fp32ScratchA;
+    TBuf<TPosition::VECCALC> fp32ScratchB;
+    TBuf<TPosition::VECCALC> fp32ScratchC;
+    TBuf<TPosition::VECCALC> fp32ScratchD;
 
     // Local Tensors
     LocalTensor<float> tensorGTmpFp32;
@@ -192,8 +226,13 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::Init(const C
     isVarLen = (tiling.isVarLen == 1);
     gvaMode = (HV != HK);
     mul0RowNum = tiling.mul0RowNum;
+    k256Mode = (K == 256);
 
-    if (BT == 64) {
+    // K=256 uses a 64-wide K block in the vector path. Keep the queue size at
+    // the equivalent of 128 K elements so the largest staging path (h/dh in the
+    // A stage: 2 * 4096 elements) still fits exactly, while the whole pipe
+    // remains within the 192 KiB UB budget.
+    if (BT == 64 && !k256Mode) {
         BUFFER_NUM = 2;
     } else {
         BUFFER_NUM = 1;
@@ -226,17 +265,25 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::Init(const C
         chunkIndicesTensor.SetGlobalBuffer((__gm__ uint64_t *)ptrChunkIndices);
     }
 
-    pipe->InitBuffer(inQue1, BUFFER_NUM, BT * K * sizeof(float));     // 64K
-    pipe->InitBuffer(inQue2, BUFFER_NUM, BT * K * sizeof(float));     // 64K
-    pipe->InitBuffer(inQue3, 2, BT * sizeof(float));                  // 1K
-    pipe->InitBuffer(inQue4, 2, BT * sizeof(float));                  // 1K
-    pipe->InitBuffer(outQue1, BUFFER_NUM, BT * K * sizeof(DataType)); // 32K
-    pipe->InitBuffer(outQue2, BUFFER_NUM, BT * sizeof(float));        // 512B
+    const uint32_t kStageElems = k256Mode ? 128U : static_cast<uint32_t>(K);
+    pipe->InitBuffer(inQue1, BUFFER_NUM, BT * kStageElems * sizeof(float));     // 32K/64K
+    pipe->InitBuffer(inQue2, BUFFER_NUM, BT * kStageElems * sizeof(float));     // 32K/64K
+    pipe->InitBuffer(inQue3, 2, BT * sizeof(float));                            // 1K
+    pipe->InitBuffer(inQue4, 2, BT * sizeof(float));                            // 1K
+    pipe->InitBuffer(outQue1, BUFFER_NUM, BT * kStageElems * sizeof(DataType)); // 16K/32K
+    pipe->InitBuffer(outQue2, BUFFER_NUM, BT * sizeof(float));                  // 512B
 
-    pipe->InitBuffer(calcBuf1, BT * 8 * sizeof(float));               // 4K
-    pipe->InitBuffer(calcBuf2, BT * 8 * sizeof(float));               // 4K
+    pipe->InitBuffer(calcBuf1, BT * 8 * sizeof(float));               // 2K
+    pipe->InitBuffer(calcBuf2, BT * 8 * sizeof(float));               // 2K
     pipe->InitBuffer(maskBuf, 64 * 64 * sizeof(float));               // 16K
-    pipe->InitBuffer(dgBuf, BT * 8 * sizeof(float));                  // 4K
+    pipe->InitBuffer(dgBuf, BT * 8 * sizeof(float));                  // 2K
+    if (k256Mode) {
+        const uint32_t scratchBytes = BT * K_BLOCK_256 * sizeof(float); // BT*64*4
+        pipe->InitBuffer(fp32ScratchA, scratchBytes);
+        pipe->InitBuffer(fp32ScratchB, scratchBytes);
+        pipe->InitBuffer(fp32ScratchC, scratchBytes);
+        pipe->InitBuffer(fp32ScratchD, scratchBytes);
+    }
 
     tensorGTmpFp32 = calcBuf1.Get<float>();
     tensorDgTmpFp32 = calcBuf2.Get<float>();
@@ -265,14 +312,21 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::Process()
         uint32_t eos = 0;
         GetChunkOffset(cuSeqlensTensor, chunkIndicesTensor, B, HV, T, BT, loopIdx, bos, eos, isVarLen);
         uint32_t real_BT = eos - bos;
-        ProcessAVector(coreIdx, loopIdx, bos, real_BT);
-        ProcessBVector(coreIdx, loopIdx, bos, real_BT);
-        if (gvaMode) {
-            ProcessCVectorForGva(coreIdx, loopIdx, bos, real_BT);
-            ProcessDVectorForGva(coreIdx, loopIdx, bos, real_BT);
+        if (k256Mode) {
+            ProcessAVectorK256(coreIdx, loopIdx, bos, real_BT);
+            ProcessBVector(coreIdx, loopIdx, bos, real_BT);
+            ProcessCVectorK256(coreIdx, loopIdx, bos, real_BT);
+            ProcessDVectorK256(coreIdx, loopIdx, bos, real_BT);
         } else {
-            ProcessCVector(coreIdx, loopIdx, bos, real_BT);
-            ProcessDVector(coreIdx, loopIdx, bos, real_BT);
+            ProcessAVector(coreIdx, loopIdx, bos, real_BT);
+            ProcessBVector(coreIdx, loopIdx, bos, real_BT);
+            if (gvaMode) {
+                ProcessCVectorForGva(coreIdx, loopIdx, bos, real_BT);
+                ProcessDVectorForGva(coreIdx, loopIdx, bos, real_BT);
+            } else {
+                ProcessCVector(coreIdx, loopIdx, bos, real_BT);
+                ProcessDVector(coreIdx, loopIdx, bos, real_BT);
+            }
         }
     }
 }
@@ -1355,6 +1409,402 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::ProcessDVect
             DataCopy(gmDk[dkOutOffset], tensorDkOut, actual_dkSize);
             outQue1.FreeTensor(tensorDkOut);
         }
+    }
+    SetVecClear();
+}
+
+// ============================================================================
+// K=256 / V=512 (non-GVA) vector path
+//
+// The original vector path uses BT x K fp32 staging buffers.  For K=256 those
+// buffers alone exceed the 192 KiB UB budget, so the K axis is processed in
+// 64-wide blocks.  The maths is unchanged: each block computes its partial
+// dq/dk contributions, while dg accumulates the partial row sums across the
+// K blocks.  B_vector (BT x BT) is common to both paths and is reused as-is.
+// ============================================================================
+
+template <typename DataType, typename GType>
+__aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::ProcessAVectorK256(
+    uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT)
+{
+    const uint32_t hDhSize = mul0RowNum * V; // mul0RowNum=8, V=512 -> 4096
+    uint32_t bIdx = loopIdx / numChunks;
+    uint32_t chunkIdx = loopIdx % numChunks;
+    uint32_t blockElems = real_BT * K_BLOCK_256;
+    WaitCubeReady();
+
+    // 同步AIV子核，等待dg_last空间释放
+    AscendC::CrossCoreSetFlag<0x1, PIPE_MTE3>(0x8);
+    AscendC::CrossCoreWaitFlag(0x8);
+
+    for (uint32_t h = 0; h < HV; h++) {
+        if ((h & 1) != subBlockIdx) {
+            continue;
+        }
+        uint64_t hOffset = ((bIdx * HV + h) * numChunks + chunkIdx) * K * V;
+        uint64_t dwOffset = (h * T + bos) * K;
+        uint64_t dgLastOffset = DqkwgScalarElemOffset(coreIdx, h, HV);
+
+        // ===== dg_last = sum(h * dh) over the whole K x V state =====
+        auto tensorSumFp32 = inQue1.AllocTensor<float>();
+        for (uint32_t row = 0; row < K; row += mul0RowNum) {
+            {
+                auto tensorHFp32 = inQue2.AllocTensor<float>();
+                auto tensorHIn = tensorHFp32[hDhSize].template ReinterpretCast<DataType>();
+                DataCopy(tensorHIn, gmH[hOffset + static_cast<uint64_t>(row) * V], hDhSize);
+                DataCopy(tensorHIn[hDhSize], gmDh[hOffset + static_cast<uint64_t>(row) * V], hDhSize);
+                inQue2.EnQue(tensorHFp32);
+            }
+            {
+                auto tensorHFp32 = inQue2.DeQue<float>();
+                auto tensorDhFp32 = tensorHFp32[hDhSize];
+                auto tensorHIn = tensorDhFp32.template ReinterpretCast<DataType>();
+                Cast(tensorHFp32, tensorHIn, RoundMode::CAST_NONE, 2 * hDhSize);
+                PipeBarrier<PIPE_V>();
+                if (row == 0) {
+                    Mul(tensorSumFp32, tensorHFp32, tensorDhFp32, hDhSize);
+                } else {
+                    Mul(tensorHFp32, tensorHFp32, tensorDhFp32, hDhSize);
+                    PipeBarrier<PIPE_V>();
+                    Add(tensorSumFp32, tensorSumFp32, tensorHFp32, hDhSize);
+                }
+                PipeBarrier<PIPE_V>();
+                inQue2.FreeTensor(tensorHFp32);
+            }
+        }
+        {
+            auto tensorDgLastOut = outQue2.AllocTensor<float>();
+            ReduceSumCustom(tensorDgLastOut, tensorSumFp32, hDhSize);
+            PipeBarrier<PIPE_V>();
+            outQue2.EnQue(tensorDgLastOut);
+            inQue1.FreeTensor(tensorSumFp32);
+        }
+        {
+            auto tensorDgLastOut = outQue2.DeQue<float>();
+            DataCopyPad(gmDgLast[dgLastOffset], tensorDgLastOut, {1, sizeof(float), 0, 0});
+            outQue2.FreeTensor(tensorDgLastOut);
+        }
+
+        // ===== dw = -dw, K blocked =====
+        for (uint32_t k0 = 0; k0 < K; k0 += K_BLOCK_256) {
+            auto tensorDwIn = inQue1.AllocTensor<DataType>();
+            CopyRowsIn(gmDw, tensorDwIn, dwOffset + k0, real_BT, K_BLOCK_256, K);
+            inQue1.EnQue(tensorDwIn);
+            auto tensorDwInDeq = inQue1.DeQue<DataType>();
+            auto tensorDwFp32 = fp32ScratchA.Get<float>();
+            Cast(tensorDwFp32, tensorDwInDeq, RoundMode::CAST_NONE, blockElems);
+            PipeBarrier<PIPE_V>();
+            Muls(tensorDwFp32, tensorDwFp32, -1.0f, blockElems);
+            PipeBarrier<PIPE_V>();
+            auto tensorDwOut = outQue1.AllocTensor<DataType>();
+            Cast(tensorDwOut, tensorDwFp32, RoundMode::CAST_RINT, blockElems);
+            outQue1.EnQue(tensorDwOut);
+            inQue1.FreeTensor(tensorDwInDeq);
+            auto tensorDwOutDeq = outQue1.DeQue<DataType>();
+            CopyRowsOut(gmDw, tensorDwOutDeq, dwOffset + k0, real_BT, K_BLOCK_256, K);
+            outQue1.FreeTensor(tensorDwOutDeq);
+        }
+    }
+}
+
+template <typename DataType, typename GType>
+__aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::ProcessCVectorK256(
+    uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT)
+{
+    uint32_t blockElems = real_BT * K_BLOCK_256;
+    WaitCubeReady();
+
+    for (uint32_t h = 0; h < HV; h++) {
+        if ((h & 1) != subBlockIdx) {
+            continue;
+        }
+        uint64_t qkOffset = (h * T + bos) * K;
+        uint64_t dqOutOffset = (h * T + bos) * K;
+        uint64_t gOffset = (h * T + bos);
+        uint64_t mm4Base = DqkwgBtxKElemOffset(coreIdx, h, HV, BT, K);
+
+        // CopyIn: g, dg (dg already contains the B-vector contribution)
+        {
+            auto tensorGIn = inQue3.AllocTensor<GType>();
+            auto tensorDgIn = inQue4.AllocTensor<GType>();
+            CopyGateWithPad(tensorGIn, gmG, gOffset, real_BT, BT);
+            CopyGateWithPad(tensorDgIn, gmDg, gOffset, real_BT, BT);
+            inQue3.EnQue(tensorGIn);
+            inQue4.EnQue(tensorDgIn);
+        }
+        auto tensorGIn = inQue3.DeQue<GType>();
+        auto tensorGFp32 = tensorGIn.template ReinterpretCast<float>();
+        auto tensorDgIn = inQue4.DeQue<GType>();
+        auto tensorDgFp32 = tensorDgIn.template ReinterpretCast<float>();
+        if constexpr (!std::is_same<GType, float>::value) {
+            Cast(tensorGFp32, tensorGIn, RoundMode::CAST_NONE, BT);
+            Cast(tensorDgFp32, tensorDgIn, RoundMode::CAST_NONE, BT);
+            PipeBarrier<PIPE_V>();
+        }
+
+        auto tensorDgAcc = fp32ScratchD.Get<float>();
+        Adds(tensorDgAcc, tensorDgFp32, 0.0f, real_BT);
+        PipeBarrier<PIPE_V>();
+
+        // Precompute exp(g) * scale once; tensorDgFinal holds the per-row gate,
+        // tensorGTmpFp32 holds its [BT, 8] Brcb expansion.
+        Exp(tensorDgFinal, tensorGFp32, real_BT);
+        PipeBarrier<PIPE_V>();
+        Muls(tensorDgFinal, tensorDgFinal, scale, real_BT);
+        PipeBarrier<PIPE_V>();
+        Brcb(tensorGTmpFp32, tensorDgFinal, CEIL_DIV(real_BT, 8), {1, 8});
+        PipeBarrier<PIPE_V>();
+
+        for (uint32_t k0 = 0; k0 < K; k0 += K_BLOCK_256) {
+            // dq_inner and q for this K block
+            {
+                auto tensorDqIn = inQue1.AllocTensor<DataType>();
+                auto tensorQIn = inQue2.AllocTensor<DataType>();
+                CopyRowsIn(gmMm4, tensorDqIn, mm4Base + k0, real_BT, K_BLOCK_256, K);
+                CopyRowsIn(gmQ, tensorQIn, qkOffset + k0, real_BT, K_BLOCK_256, K);
+                inQue1.EnQue(tensorDqIn);
+                inQue2.EnQue(tensorQIn);
+            }
+            auto tensorDqIn = inQue1.DeQue<DataType>();
+            auto tensorQIn = inQue2.DeQue<DataType>();
+            auto tensorDqFp32 = fp32ScratchA.Get<float>();
+            auto tensorQFp32 = fp32ScratchB.Get<float>();
+            Cast(tensorDqFp32, tensorDqIn, RoundMode::CAST_NONE, blockElems);
+            Cast(tensorQFp32, tensorQIn, RoundMode::CAST_NONE, blockElems);
+            PipeBarrier<PIPE_V>();
+            inQue1.FreeTensor(tensorDqIn);
+            inQue2.FreeTensor(tensorQIn);
+
+            // dq_state = dq_inner * exp(g)[:,None] * scale (gate precomputed once)
+            Mul(tensorDqFp32, tensorDqFp32, tensorGTmpFp32, K_BLOCK_256, real_BT, {1, 1, 0, 8, 8, 1});
+            PipeBarrier<PIPE_V>();
+
+            // dg_C partial = row_sum(dq_state * q) over this K block
+            Mul(tensorQFp32, tensorDqFp32, tensorQFp32, blockElems);
+            PipeBarrier<PIPE_V>();
+            auto tensorDgPart = tensorGFp32;
+            RowSumFp32(tensorDgPart, tensorQFp32, real_BT, K_BLOCK_256);
+            PipeBarrier<PIPE_V>();
+            Add(tensorDgAcc, tensorDgAcc, tensorDgPart, real_BT);
+            PipeBarrier<PIPE_V>();
+
+            // dq += mm6 for this K block
+            {
+                auto tensorMm6In = inQue1.AllocTensor<DataType>();
+                CopyRowsIn(gmMm6, tensorMm6In, mm4Base + k0, real_BT, K_BLOCK_256, K);
+                inQue1.EnQue(tensorMm6In);
+                auto tensorMm6InDeq = inQue1.DeQue<DataType>();
+                auto tensorMm6Fp32 = fp32ScratchC.Get<float>();
+                Cast(tensorMm6Fp32, tensorMm6InDeq, RoundMode::CAST_NONE, blockElems);
+                PipeBarrier<PIPE_V>();
+                inQue1.FreeTensor(tensorMm6InDeq);
+                Add(tensorDqFp32, tensorDqFp32, tensorMm6Fp32, blockElems);
+                PipeBarrier<PIPE_V>();
+                auto tensorDqOut = outQue1.AllocTensor<DataType>();
+                Cast(tensorDqOut, tensorDqFp32, RoundMode::CAST_RINT, blockElems);
+                outQue1.EnQue(tensorDqOut);
+                auto tensorDqOutDeq = outQue1.DeQue<DataType>();
+                CopyRowsOut(gmDq, tensorDqOutDeq, dqOutOffset + k0, real_BT, K_BLOCK_256, K);
+                outQue1.FreeTensor(tensorDqOutDeq);
+            }
+        }
+
+        // dg = B + C contributions
+        {
+            auto tensorDgOut = outQue2.AllocTensor<GType>();
+            if constexpr (std::is_same<GType, float>::value) {
+                DataCopy(tensorDgOut, tensorDgAcc, BT);
+            } else {
+                Cast(tensorDgOut, tensorDgAcc, RoundMode::CAST_RINT, BT);
+            }
+            outQue2.EnQue(tensorDgOut);
+            auto tensorDgOutDeq = outQue2.DeQue<GType>();
+            DataCopyPad(gmDg[gOffset], tensorDgOutDeq, {1, static_cast<uint16_t>(real_BT * sizeof(GType)), 0, 0});
+            outQue2.FreeTensor(tensorDgOutDeq);
+        }
+        inQue3.FreeTensor(tensorGIn);
+        inQue4.FreeTensor(tensorDgIn);
+    }
+    SetVecClear();
+}
+
+template <typename DataType, typename GType>
+__aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType>::ProcessDVectorK256(
+    uint32_t coreIdx, uint32_t loopIdx, uint32_t bos, uint32_t real_BT)
+{
+    uint32_t real_BT_aligned = (real_BT + 15) / 16 * 16;
+    uint32_t blockElems = real_BT * K_BLOCK_256;
+    WaitCubeReady();
+
+    // wait dg out
+    TEventID eventIdMte3ToMte2 = GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2);
+    SetFlag<HardEvent::MTE3_MTE2>(eventIdMte3ToMte2);
+    WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte3ToMte2);
+
+    for (uint32_t h = 0; h < HV; h++) {
+        if ((h & 1) != subBlockIdx) {
+            continue;
+        }
+        uint64_t kOffset = (h * T + bos) * K;
+        uint64_t dkOutOffset = (h * T + bos) * K;
+        uint64_t gOffset = (h * T + bos);
+        uint64_t mm5Base = DqkwgBtxKElemOffset(coreIdx, h, HV, BT, K);
+
+        // dg_last = sum(h * dh), produced by A_vector
+        {
+            uint64_t dgLastOffset = DqkwgScalarElemOffset(coreIdx, h, HV);
+            DataCopyExtParams copyParams{1, sizeof(float), 0, 0, 0};
+            DataCopyPadExtParams<float> padParams{true, 0, 7, 0};
+            TEventID eventId = GetTPipePtr()->FetchEventID(HardEvent::V_MTE2);
+            SetFlag<HardEvent::V_MTE2>(eventId);
+            WaitFlag<HardEvent::V_MTE2>(eventId);
+            DataCopyPad(tensorDgTmpFp32[8], gmDgLast[dgLastOffset], copyParams, padParams);
+            TEventID eDg = GetTPipePtr()->FetchEventID(HardEvent::MTE2_V);
+            SetFlag<HardEvent::MTE2_V>(eDg);
+            WaitFlag<HardEvent::MTE2_V>(eDg);
+            Brcb(tensorGTmpFp32[16], tensorDgTmpFp32[8], 1, {1, 8});
+            PipeBarrier<PIPE_V>();
+        }
+
+        // CopyIn: g, dg (dg contains the B + C contributions)
+        {
+            auto tensorGIn = inQue3.AllocTensor<GType>();
+            auto tensorDgIn = inQue4.AllocTensor<GType>();
+            CopyGateWithPad(tensorGIn, gmG, gOffset, real_BT, BT);
+            CopyGateWithPad(tensorDgIn, gmDg, gOffset, real_BT, BT);
+            inQue3.EnQue(tensorGIn);
+            inQue4.EnQue(tensorDgIn);
+        }
+        auto tensorGIn = inQue3.DeQue<GType>();
+        auto tensorGFp32 = tensorGIn.template ReinterpretCast<float>();
+        auto tensorDgIn = inQue4.DeQue<GType>();
+        auto tensorDgFp32 = tensorDgIn.template ReinterpretCast<float>();
+        if constexpr (!std::is_same<GType, float>::value) {
+            Cast(tensorGFp32, tensorGIn, RoundMode::CAST_NONE, real_BT_aligned);
+            Cast(tensorDgFp32, tensorDgIn, RoundMode::CAST_NONE, real_BT_aligned);
+            PipeBarrier<PIPE_V>();
+        }
+
+        auto tensorDgAcc = fp32ScratchD.Get<float>();
+        Adds(tensorDgAcc, tensorDgFp32, 0.0f, real_BT);
+        PipeBarrier<PIPE_V>();
+
+        // exp(-g + g_last) factor for every row
+        uint32_t last_line_no = (real_BT - 1) / 8 * 8;
+        uint32_t last_line_idx = real_BT - 1 - last_line_no;
+        Brcb(tensorDgFinal, tensorGFp32[last_line_no], 1, {1, 8});
+        PipeBarrier<PIPE_V>();
+        Muls(tensorGFp32, tensorGFp32, -1.0f, real_BT_aligned);
+        DataCopy(tensorGTmpFp32, tensorDgFinal[last_line_idx * 8], 8);
+        PipeBarrier<PIPE_V>();
+        AscendC::Add(tensorGFp32, tensorGFp32, tensorDgFinal[last_line_idx * 8], CAL_NUM_FLOAT,
+                     BT / CAL_NUM_FLOAT, {1, 1, 0, 8, 8, 0});
+        PipeBarrier<PIPE_V>();
+        Exp(tensorGFp32, tensorGFp32, real_BT_aligned);
+        PipeBarrier<PIPE_V>();
+
+        auto tensorDgRowAll = tensorDgTmpFp32[64];
+        Duplicate(tensorDgRowAll, 0.0f, BT);
+        PipeBarrier<PIPE_V>();
+
+        for (uint32_t k0 = 0; k0 < K; k0 += K_BLOCK_256) {
+            // dk_inner and k for this K block
+            {
+                auto tensorDkIn = inQue1.AllocTensor<DataType>();
+                auto tensorKIn = inQue2.AllocTensor<DataType>();
+                CopyRowsIn(gmMm5, tensorDkIn, mm5Base + k0, real_BT, K_BLOCK_256, K);
+                CopyRowsIn(gmK, tensorKIn, kOffset + k0, real_BT, K_BLOCK_256, K);
+                inQue1.EnQue(tensorDkIn);
+                inQue2.EnQue(tensorKIn);
+            }
+            auto tensorDkIn = inQue1.DeQue<DataType>();
+            auto tensorKIn = inQue2.DeQue<DataType>();
+            auto tensorDkFp32 = fp32ScratchA.Get<float>();
+            auto tensorKFp32 = fp32ScratchB.Get<float>();
+            Cast(tensorDkFp32, tensorDkIn, RoundMode::CAST_NONE, blockElems);
+            Cast(tensorKFp32, tensorKIn, RoundMode::CAST_NONE, blockElems);
+            PipeBarrier<PIPE_V>();
+            inQue1.FreeTensor(tensorDkIn);
+            inQue2.FreeTensor(tensorKIn);
+
+            // dk_state = dk_inner * exp(-g + g_last)[:,None]
+            auto tensorGateBrcb = fp32ScratchC.Get<float>();
+            Brcb(tensorGateBrcb, tensorGFp32, CEIL_DIV(real_BT, 8), {1, 8});
+            PipeBarrier<PIPE_V>();
+            Mul(tensorDkFp32, tensorDkFp32, tensorGateBrcb, K_BLOCK_256, real_BT, {1, 1, 0, 8, 8, 1});
+            PipeBarrier<PIPE_V>();
+
+            // dg_D partial: subtract row_sum(dk_state * k)
+            Mul(tensorKFp32, tensorKFp32, tensorDkFp32, blockElems);
+            PipeBarrier<PIPE_V>();
+            auto tensorDgPart = tensorDgFinal;
+            RowSumFp32(tensorDgPart, tensorKFp32, real_BT, K_BLOCK_256);
+            PipeBarrier<PIPE_V>();
+            Sub(tensorDgAcc, tensorDgAcc, tensorDgPart, real_BT);
+            PipeBarrier<PIPE_V>();
+            Add(tensorDgRowAll, tensorDgRowAll, tensorDgPart, real_BT);
+            PipeBarrier<PIPE_V>();
+
+            // dk += mm7 for this K block
+            {
+                auto tensorMm7In = inQue1.AllocTensor<DataType>();
+                CopyRowsIn(gmMm7, tensorMm7In, mm5Base + k0, real_BT, K_BLOCK_256, K);
+                inQue1.EnQue(tensorMm7In);
+                auto tensorMm7InDeq = inQue1.DeQue<DataType>();
+                auto tensorMm7Fp32 = fp32ScratchC.Get<float>();
+                Cast(tensorMm7Fp32, tensorMm7InDeq, RoundMode::CAST_NONE, blockElems);
+                PipeBarrier<PIPE_V>();
+                inQue1.FreeTensor(tensorMm7InDeq);
+                Add(tensorDkFp32, tensorDkFp32, tensorMm7Fp32, blockElems);
+                PipeBarrier<PIPE_V>();
+                auto tensorDkOut = outQue1.AllocTensor<DataType>();
+                Cast(tensorDkOut, tensorDkFp32, RoundMode::CAST_RINT, blockElems);
+                outQue1.EnQue(tensorDkOut);
+                auto tensorDkOutDeq = outQue1.DeQue<DataType>();
+                CopyRowsOut(gmDk, tensorDkOutDeq, dkOutOffset + k0, real_BT, K_BLOCK_256, K);
+                outQue1.FreeTensor(tensorDkOutDeq);
+            }
+        }
+
+        // Finish dg: B+C - row_sum(dk_state*k) + dg_last_term at the last token
+        if (real_BT > FP32_PER_REPEAT) {
+            Add(tensorDgRowAll, tensorDgRowAll, tensorDgRowAll[FP32_PER_REPEAT], real_BT - FP32_PER_REPEAT);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(tensorDgFinal, tensorDgRowAll, FP32_PER_REPEAT, 1, 1, 1, 8);
+        } else {
+            WholeReduceSum(tensorDgFinal, tensorDgRowAll, real_BT, 1, 1, 1, 8);
+        }
+        PipeBarrier<PIPE_V>();
+        Brcb(tensorDgTmpFp32, tensorDgFinal, 1, {1, 8}); // sum0 -> [0..7]
+        PipeBarrier<PIPE_V>();
+        Exp(tensorGTmpFp32, tensorGTmpFp32, 8); // exp(g_last) -> [0..7]
+        PipeBarrier<PIPE_V>();
+        Mul(tensorDgTmpFp32[16], tensorGTmpFp32[16], tensorGTmpFp32, 8);
+        PipeBarrier<PIPE_V>();
+        Add(tensorDgTmpFp32[16], tensorDgTmpFp32[16], tensorDgTmpFp32, 8); // dg_last_term
+        PipeBarrier<PIPE_V>();
+        Brcb(tensorDgFinal, tensorDgTmpFp32[16], 1, {1, 8});
+        PipeBarrier<PIPE_V>();
+        uint64_t offset = (real_BT - 1) / 8 * 8;
+        uint64_t mask[1] = {0};
+        mask[0] = 1ULL << (real_BT - 1 - offset);
+        Add(tensorDgAcc[offset], tensorDgAcc[offset], tensorDgFinal, mask, 1, {1, 1, 1, 8, 8, 8});
+        PipeBarrier<PIPE_V>();
+
+        {
+            auto tensorDgOut = outQue2.AllocTensor<GType>();
+            if constexpr (std::is_same<GType, float>::value) {
+                DataCopy(tensorDgOut, tensorDgAcc, BT);
+            } else {
+                Cast(tensorDgOut, tensorDgAcc, RoundMode::CAST_RINT, BT);
+            }
+            outQue2.EnQue(tensorDgOut);
+            auto tensorDgOutDeq = outQue2.DeQue<GType>();
+            DataCopyPad(gmDg[gOffset], tensorDgOutDeq, {1, static_cast<uint16_t>(real_BT * sizeof(GType)), 0, 0});
+            outQue2.FreeTensor(tensorDgOutDeq);
+        }
+        inQue3.FreeTensor(tensorGIn);
+        inQue4.FreeTensor(tensorDgIn);
     }
     SetVecClear();
 }

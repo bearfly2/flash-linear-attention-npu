@@ -57,6 +57,10 @@ cases = {   #B,HV,HK,T,chunk_size,dtype,Gtype,scale,cu_seqlens, K,V
         "case_step2_10": [176,64,2,24,64,torch.bfloat16,torch.float32,0.03125, None,128,256],
         "case_step2_11": [1,48,16,65536,64,torch.float16,torch.float32,0.03125, generate_increasing_sequence(0, 65536, 667),128,256],
         "case_step2_12": [1,48,16,65536,128,torch.bfloat16,torch.float32,0.03125, generate_increasing_sequence(0, 65536, 13),128,256],
+        # K=256/V=512 (910B A2, non-GVA, chunk=64)
+        "case_k256v512_small": [1,2,2,128,64,torch.bfloat16,torch.float32,0.0625,None,256,512],
+        "case_k256v512_bs8": [8,20,20,336,64,torch.bfloat16,torch.float32,0.0625,None,256,512],
+        "case_k256v512_bs16": [16,20,20,336,64,torch.bfloat16,torch.float32,0.0625,None,256,512],
 }
 def error_exit(msg):
     print(f"[error_exit] {msg}")
@@ -66,8 +70,14 @@ def verify_case(case_name, case):
             error_exit(f"{case_name} varlen only support B = 1")
     if case["HV"] % case["HK"] != 0 or case["HV"] < case["HK"]:
             error_exit(f"{case_name} HV must be divisible by HK")
-    if case["K"] != 128 or (case["V"] != 128 and case["V"] != 256):
-            error_exit(f"{case_name} K must be 128 and V must be 128 or 256")
+    is_k128 = case["K"] == 128 and case["V"] in (128, 256)
+    is_k256 = case["K"] == 256 and case["V"] == 512
+    if not is_k128 and not is_k256:
+            error_exit(f"{case_name} unsupported K/V: K={case['K']}, V={case['V']}")
+    if is_k256 and case["HV"] != case["HK"]:
+            error_exit(f"{case_name} K=256/V=512 currently requires HV == HK (non-GVA)")
+    if is_k256 and case["chunk_size"] != 64:
+            error_exit(f"{case_name} K=256/V=512 currently requires chunk_size = 64")
     return True
 def get_case_info(case_name):
     case = {#B,HV,HK,T,chunk_size,dtype,Gtype,scale,cu_seqlens, K,V

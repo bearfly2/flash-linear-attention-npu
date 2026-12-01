@@ -127,12 +127,22 @@ ASCENDC_EXTERN_C ge::graphStatus TilingChunkBwdDqkwg(gert::TilingContext* contex
                 "v,dox,dv [B,HV,T,V], g [B,HV,T], h,dh [B,HV,NC,K,V].");
             return ge::GRAPH_FAILED;
         }
-        if (K != 128) {
-            OP_LOGE(context->GetNodeName(), "K should be 128, but now K = %ld.", K);
+        const bool isK128 = (K == 128) && ((V == 128) || (V == 256));
+        const bool isK256 = (K == 256) && (V == 512);
+        if (!isK128 && !isK256) {
+            OP_LOGE(context->GetNodeName(),
+                    "Unsupported K/V combination: K = %ld, V = %ld. Supported: K=128 with V=128/256, or K=256 with V=512.",
+                    K, V);
             return ge::GRAPH_FAILED;
         }
-        if (V != 128 && V != 256) {
-            OP_LOGE(context->GetNodeName(), "V should be 128 or 256, but now V = %ld.", V);
+        // K=256/V=512 currently uses the non-GVA (HK == HV) vector path only, and chunk_size must be 64.
+        if (isK256 && HV != HK) {
+            OP_LOGE(context->GetNodeName(),
+                    "K=256/V=512 currently requires HV == HK (no GVA), but HV = %ld, HK = %ld.", HV, HK);
+            return ge::GRAPH_FAILED;
+        }
+        if (isK256 && BT != 64) {
+            OP_LOGE(context->GetNodeName(), "K=256/V=512 currently requires chunkSize = 64, but got %ld.", BT);
             return ge::GRAPH_FAILED;
         }
 
@@ -211,7 +221,9 @@ ASCENDC_EXTERN_C ge::graphStatus TilingChunkBwdDqkwg(gert::TilingContext* contex
     tilingData.set_BT(BT);
     tilingData.set_numChunks(numChunks);
     tilingData.set_scale(scale);
-    tilingData.set_mul0RowNum(V == 256 ? 16 : 32);
+    // Keep the per-row h/dh staging at 4096 elements so the A-vector dg_last
+    // reduction fits the BT*K staging buffer: 4096/V rows per iteration.
+    tilingData.set_mul0RowNum(static_cast<uint32_t>(4096 / V));
     tilingData.set_aicCoreNum(static_cast<uint32_t>(aicNum));
 
     tilingData.set_wsMm3Offset(wsMm3Offset);

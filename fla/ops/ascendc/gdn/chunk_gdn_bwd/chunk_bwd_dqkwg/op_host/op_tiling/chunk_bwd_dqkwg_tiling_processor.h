@@ -100,8 +100,10 @@ static constexpr int64_t CHUNK_SIZE_64 = 64;
 static constexpr int64_t CHUNK_SIZE_128 = 128;
 static constexpr int64_t CHUNK_INDICES_DIM_1_SIZE = 2;
 static constexpr int64_t K_SIZE_128 = 128;
+static constexpr int64_t K_SIZE_256 = 256;
 static constexpr int64_t V_SIZE_128 = 128;
 static constexpr int64_t V_SIZE_256 = 256;
+static constexpr int64_t V_SIZE_512 = 512;
 
 static constexpr const char *const INPUT_Q_NAME = "q";
 static constexpr const char *const INPUT_K_NAME = "k";
@@ -226,11 +228,20 @@ public:
                     OP_LOGE(ctx_.nodeName, "BT should be 64 or 128, but get %ld.", BT),
                     return ge::GRAPH_FAILED);
 
-        OP_CHECK_IF(K != K_SIZE_128,
-                    OP_LOGE(ctx_.nodeName, "K should be 128, but now K = %ld.", K),
+        const bool isK128 = (K == K_SIZE_128) && ((V == V_SIZE_128) || (V == V_SIZE_256));
+        const bool isK256 = (K == K_SIZE_256) && (V == V_SIZE_512);
+        OP_CHECK_IF(!isK128 && !isK256,
+                    OP_LOGE(ctx_.nodeName,
+                            "Unsupported K/V combination: K = %ld, V = %ld. Supported: K=128 with V=128/256, or K=256 with V=512.",
+                            K, V),
                     return ge::GRAPH_FAILED);
-        OP_CHECK_IF(V != V_SIZE_128 && V != V_SIZE_256,
-                    OP_LOGE(ctx_.nodeName, "V should be 128 or 256, but now V = %ld.", V),
+        // K=256/V=512 currently uses the non-GVA (HK == HV) vector path only, and chunk_size must be 64.
+        OP_CHECK_IF(isK256 && (HV != HK),
+                    OP_LOGE(ctx_.nodeName, "K=256/V=512 currently requires HV == HK (no GVA), but HV = %ld, HK = %ld.",
+                            HV, HK),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(isK256 && BT != CHUNK_SIZE_64,
+                    OP_LOGE(ctx_.nodeName, "K=256/V=512 currently requires chunkSize = 64, but got %ld.", BT),
                     return ge::GRAPH_FAILED);
 
         int64_t numChunks = CeilDiv(T, BT);
@@ -244,7 +255,9 @@ public:
         tiling_.BT = BT;
         tiling_.numChunks = numChunks;
         tiling_.scale = ctx_.scale;
-        tiling_.mul0RowNum = (V == V_SIZE_256) ? 16 : 32;
+        // Keep the per-row h/dh staging at 4096 elements so the A-vector dg_last
+        // reduction fits the BT*K staging buffer: 4096/V rows per iteration.
+        tiling_.mul0RowNum = static_cast<uint32_t>(4096 / V);
         return ge::GRAPH_SUCCESS;
     }
 

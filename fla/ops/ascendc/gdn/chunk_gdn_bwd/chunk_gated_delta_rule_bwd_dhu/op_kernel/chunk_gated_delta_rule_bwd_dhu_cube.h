@@ -32,7 +32,7 @@
 
 namespace GDN {
 
-template <typename DT, int V_DIM>
+template <typename DT, int V_DIM, int K_DIM_T = 128>
 class ChunkGatedDeltaRuleBwdDhuCube {
 public:
     __aicore__ inline ChunkGatedDeltaRuleBwdDhuCube() = default;
@@ -57,6 +57,8 @@ public:
         T_ = tiling_->T;
         K_ = tiling_->K;
         V_ = tiling_->V;
+        VStride_ = tiling_->VStride;
+        vBlockCount_ = tiling_->vBlockCount > 0 ? tiling_->vBlockCount : 1;
         HRatio_ = tiling_->HRatio;
         chunkSize_ = tiling_->chunkSize;
         totalChunkNum_ = tiling_->totalChunkNum;
@@ -112,8 +114,11 @@ public:
         const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
 
         for (int64_t taskIdx = blockIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-            const int64_t seqIdx = taskIdx / headWindowNum_;
-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
+            const int64_t vBlockIdx = taskIdx % vBlockCount_;
+            const int64_t logicalTaskIdx = taskIdx / vBlockCount_;
+            const int64_t seqIdx = logicalTaskIdx / headWindowNum_;
+            const int64_t headWindowIdx = logicalTaskIdx - seqIdx * headWindowNum_;
+            const int64_t vBlockOffset = vBlockIdx * V_;
             const int64_t hvBase = headWindowIdx * headsPerTask_;
             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
             const int64_t taskRound = (taskIdx - blockIdx) / blockNum;
@@ -145,16 +150,18 @@ public:
                     const bool releaseKAfterUse = !nextHeadUsesSameK;
                     const int64_t hq = hv / HRatio_;
                     const int64_t kBase = ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
-                    const int64_t dOBase = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_;
+                    const int64_t dOBase = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * VStride_ +
+                                           vBlockOffset;
                     const int64_t dhBase =
-                        ((chunkInfo.bIdx * HV_ + hv) * totalChunkNum_ + chunkInfo.outputChunkIdx) * K_ * V_;
+                        ((chunkInfo.bIdx * HV_ + hv) * totalChunkNum_ + chunkInfo.outputChunkIdx) * K_ * VStride_ +
+                        vBlockOffset;
                     const int64_t slotBase = WorkspaceBase(blockIdx, workspaceSlot);
 
                     LayoutTagK tagK = LayoutTagK::MakeLayout<DT>(chunkSize_, K_);
-                    LayoutTagState tagState = LayoutTagState::MakeLayout<DT>(K_, V_DIM);
+                    LayoutTagState tagState = LayoutTagState::MakeLayout<DT>(K_, VStride_);
                     LayoutTagDvState tagDvState = LayoutTagDvState::MakeLayout<DT>(chunkSize_, V_DIM);
                     LayoutTagQGT tagQGT = LayoutTagQGT::MakeLayout<DT>(K_, chunkSize_);
-                    LayoutTagDO tagDO = LayoutTagDO::MakeLayout<DT>(chunkSize_, V_DIM);
+                    LayoutTagDO tagDO = LayoutTagDO::MakeLayout<DT>(chunkSize_, VStride_);
                     LayoutTagTermQ tagTermQ = LayoutTagTermQ::MakeLayout<DT>(K_, V_DIM);
 
                     auto layoutK = tla::MakeLayoutFromTag(tagK);
@@ -289,12 +296,13 @@ public:
                     const int64_t hv = hvBase + headOffset;
                     const int64_t workspaceSlot = windowStartSlot + headOffset;
                     const int64_t wBase = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * K_;
-                    const int64_t dv2Base = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_;
+                    const int64_t dv2Base = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * VStride_ +
+                                            vBlockOffset;
                     const int64_t slotBase = WorkspaceBase(blockIdx, workspaceSlot);
                     const uint32_t residentSlot = static_cast<uint32_t>(workspaceSlot) & 1U;
 
                     LayoutTagWT tagWT = LayoutTagWT::MakeLayout<DT>(K_, chunkSize_);
-                    LayoutTagDv2 tagDv2 = LayoutTagDv2::MakeLayout<DT>(chunkSize_, V_DIM);
+                    LayoutTagDv2 tagDv2 = LayoutTagDv2::MakeLayout<DT>(chunkSize_, VStride_);
                     LayoutTagTermW tagTermW = LayoutTagTermW::MakeLayout<DT>(K_, V_DIM);
 
                     auto layoutWT = tla::MakeLayoutFromTag(tagWT);
@@ -424,9 +432,13 @@ private:
     using CopyL0CToGm_TermW = typename TileCopyTermW::template CopyL0CToGm<Tensor>;
 
     static constexpr uint32_t BUFFER_COUNT_2 = 2;
-    static constexpr uint32_t K_DIM = 128;
+    static constexpr uint32_t K_DIM = K_DIM_T;
     static constexpr uint32_t CHUNK_MAX = 128;
-    static constexpr uint32_t L0_K_TILE = V_DIM == 256 ? 64 : K_DIM;
+    // L0C/Mmad output tiles are capped at 128 rows; termQ/termW for K=256
+    // walk the K dimension in two such tiles.
+    static constexpr uint32_t L0_M_TILE = 128;
+    // For K=256 the L0 K tile must stay at 64 so L0A/L0B ping-pong fit.
+    static constexpr uint32_t L0_K_TILE = (V_DIM == 256 || K_DIM_T > 128) ? 64 : K_DIM;
 
     static constexpr auto L1A_LAYOUT_K =
         tla::MakeLayout<DT, LayoutTagL1A_DvState>(tla::Int<CHUNK_MAX>{}, tla::Int<K_DIM>{});
@@ -464,10 +476,11 @@ private:
     static_assert(L1_USED_BYTES <= L1_TOTAL_BYTES, "chunk_gated_delta_rule_bwd_dhu cube L1 usage exceeds 512KB.");
 
     static constexpr uint32_t L0_BUFFER_COUNT = BUFFER_COUNT_2;
-    static constexpr uint32_t L0A_TILE_BYTES = CHUNK_MAX * L0_K_TILE * sizeof(DT);
+    // L0A holds an m=L0_M_TILE tile for the termQ/termW products.
+    static constexpr uint32_t L0A_TILE_BYTES = L0_M_TILE * L0_K_TILE * sizeof(DT);
     static constexpr uint32_t L0B_TILE_BYTES = L0_K_TILE * V_DIM * sizeof(DT);
     static constexpr uint32_t L0C_MAX_BUFFER_COUNT = BUFFER_COUNT_2;
-    static constexpr uint32_t L0C_TILE_BYTES = K_DIM * V_DIM * sizeof(ElementAccumulator);
+    static constexpr uint32_t L0C_TILE_BYTES = L0_M_TILE * V_DIM * sizeof(ElementAccumulator);
     static constexpr bool ENABLE_L0C_DOUBLE_BUFFER = L0C_TILE_BYTES * L0C_MAX_BUFFER_COUNT <= ArchTag::L0C_SIZE;
     static constexpr uint32_t L0C_BUFFER_COUNT = ENABLE_L0C_DOUBLE_BUFFER ? L0C_MAX_BUFFER_COUNT : 1;
     static_assert(L0C_TILE_BYTES * L0C_BUFFER_COUNT <= ArchTag::L0C_SIZE,
@@ -603,68 +616,76 @@ private:
             mActual = 16;
         }
 
-        const uint32_t l0CSlot = curL0C_;
-        const int32_t l0CEvent = L0CEvent(l0CSlot);
-        auto layoutL0C = tla::MakeLayoutL0C(mActual, n);
-        auto tensorL0C = tla::MakeTensor(l0C[l0CSlot], layoutL0C, Catlass::Arch::PositionL0C{});
-        auto tensorTileL0C = tla::GetTile(tensorL0C, tla::MakeCoord(0, 0), tla::MakeShape(mActual, n));
+        // L0C/Mmad tiles are limited to 128 rows.  K=256 term products have
+        // m=K_=256, so walk the output in 128-row blocks.
+        for (uint32_t mOffset = 0; mOffset < mActual; mOffset += L0_M_TILE) {
+            const uint32_t curM = (mOffset + L0_M_TILE > mActual) ? (mActual - mOffset) : L0_M_TILE;
+            const bool lastMTile = mOffset + curM >= mActual;
+            const uint32_t l0CSlot = curL0C_;
+            const int32_t l0CEvent = L0CEvent(l0CSlot);
+            auto layoutL0C = tla::MakeLayoutL0C(curM, n);
+            auto tensorL0C = tla::MakeTensor(l0C[l0CSlot], layoutL0C, Catlass::Arch::PositionL0C{});
+            auto tensorTileL0C = tla::GetTile(tensorL0C, tla::MakeCoord(0, 0), tla::MakeShape(curM, n));
 
-        for (uint32_t kOffset = 0; kOffset < k; kOffset += L0_K_TILE) {
-            const uint32_t curK = kOffset + L0_K_TILE > k ? k - kOffset : L0_K_TILE;
-            const bool firstK = kOffset == 0;
-            const bool lastK = kOffset + curK >= k;
-            const uint32_t l0Slot = curL0_;
-            const int32_t l0AEvent = L0AEvent(l0Slot);
-            const int32_t l0BEvent = L0BEvent(l0Slot);
-            const int32_t l0ReadyEvent = L0ReadyEvent(l0Slot);
+            for (uint32_t kOffset = 0; kOffset < k; kOffset += L0_K_TILE) {
+                const uint32_t curK = kOffset + L0_K_TILE > k ? k - kOffset : L0_K_TILE;
+                const bool firstK = kOffset == 0;
+                const bool lastK = kOffset + curK >= k;
+                const uint32_t l0Slot = curL0_;
+                const int32_t l0AEvent = L0AEvent(l0Slot);
+                const int32_t l0BEvent = L0BEvent(l0Slot);
+                const int32_t l0ReadyEvent = L0ReadyEvent(l0Slot);
 
-            auto layoutL0A = tla::MakeLayout<DT, LayoutTagL0A>(mActual, curK);
-            auto tensorL0A = tla::MakeTensor(l0A[l0Slot], layoutL0A, Catlass::Arch::PositionL0A{});
-            auto tensorTileL1A = tla::GetTile(tensorL1A, tla::MakeCoord(0, kOffset),
-                                              tla::MakeShape(mActual, curK));
-            if (waitL1AReady) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEvent);
-                waitL1AReady = false;
-            }
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEvent);
-            copyL1ToL0A(tensorL0A, tensorTileL1A);
-            if (lastK && releaseL1AAfterUse) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvent);
+                auto layoutL0A = tla::MakeLayout<DT, LayoutTagL0A>(curM, curK);
+                auto tensorL0A = tla::MakeTensor(l0A[l0Slot], layoutL0A, Catlass::Arch::PositionL0A{});
+                auto tensorTileL1A = tla::GetTile(tensorL1A, tla::MakeCoord(mOffset, kOffset),
+                                                  tla::MakeShape(curM, curK));
+                if (waitL1AReady) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEvent);
+                    waitL1AReady = false;
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEvent);
+                copyL1ToL0A(tensorL0A, tensorTileL1A);
+                if (lastK && lastMTile && releaseL1AAfterUse) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvent);
+                }
+
+                auto layoutL0B = tla::MakeLayout<DT, LayoutTagL0B>(curK, n);
+                auto tensorL0B = tla::MakeTensor(l0B[l0Slot], layoutL0B, Catlass::Arch::PositionL0B{});
+                auto tensorTileL1B = tla::GetTile(tensorL1B, tla::MakeCoord(kOffset, 0),
+                                                  tla::MakeShape(curK, n));
+                if (waitL1BReady) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEvent);
+                    waitL1BReady = false;
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEvent);
+                copyL1ToL0B(tensorL0B, tensorTileL1B);
+                if (lastK && lastMTile && releaseL1BAfterUse) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvent);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0ReadyEvent);
+                curL0_ ^= 1U;
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0ReadyEvent);
+                if (firstK) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEvent);
+                }
+                const uint8_t mmadUnitFlag = lastK ? 0b11 : 0b10;
+                tileMmad(tensorTileL0C, tensorL0A, tensorL0B, firstK, mmadUnitFlag);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEvent);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEvent);
+                if (lastK) {
+                    AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEvent);
+                }
             }
 
-            auto layoutL0B = tla::MakeLayout<DT, LayoutTagL0B>(curK, n);
-            auto tensorL0B = tla::MakeTensor(l0B[l0Slot], layoutL0B, Catlass::Arch::PositionL0B{});
-            auto tensorTileL1B = tla::GetTile(tensorL1B, tla::MakeCoord(kOffset, 0),
-                                              tla::MakeShape(curK, n));
-            if (waitL1BReady) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEvent);
-                waitL1BReady = false;
-            }
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEvent);
-            copyL1ToL0B(tensorL0B, tensorTileL1B);
-            if (lastK && releaseL1BAfterUse) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvent);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0ReadyEvent);
-            curL0_ ^= 1U;
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0ReadyEvent);
-            if (firstK) {
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEvent);
-            }
-            const uint8_t mmadUnitFlag = lastK ? 0b11 : 0b10;
-            tileMmad(tensorTileL0C, tensorL0A, tensorL0B, firstK, mmadUnitFlag);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEvent);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEvent);
-            if (lastK) {
-                AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEvent);
-            }
+            SwitchL0C();
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEvent);
+            auto tensorBlockCSub = tla::GetTile(tensorBlockC, tla::MakeCoord(mOffset, 0),
+                                               tla::MakeShape(curM, n));
+            copyL0CToGm(tensorBlockCSub, tensorL0C, 0b11);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEvent);
         }
-
-        SwitchL0C();
-        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEvent);
-        copyL0CToGm(tensorBlockC, tensorL0C, 0b11);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEvent);
     }
 
     GM_ADDR k_ = nullptr;
@@ -684,6 +705,8 @@ private:
     int64_t T_ = 0;
     int64_t K_ = 0;
     int64_t V_ = 0;
+    int64_t VStride_ = 0;
+    int64_t vBlockCount_ = 1;
     int64_t HRatio_ = 0;
     int64_t chunkSize_ = 0;
     int64_t totalChunkNum_ = 0;

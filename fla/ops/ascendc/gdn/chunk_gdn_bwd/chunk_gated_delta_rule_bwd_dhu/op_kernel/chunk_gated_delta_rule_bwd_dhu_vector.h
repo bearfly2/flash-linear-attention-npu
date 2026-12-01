@@ -58,6 +58,8 @@ public:
         T_ = tiling_->T;
         K_ = tiling_->K;
         V_ = tiling_->V;
+        VStride_ = tiling_->VStride;
+        vBlockCount_ = tiling_->vBlockCount > 0 ? tiling_->vBlockCount : 1;
         HRatio_ = tiling_->HRatio;
         chunkSize_ = tiling_->chunkSize;
         totalChunkNum_ = tiling_->totalChunkNum;
@@ -152,8 +154,11 @@ public:
         const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
 
         for (int64_t taskIdx = coreIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-            const int64_t seqIdx = taskIdx / headWindowNum_;
-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
+            const int64_t vBlockIdx = taskIdx % vBlockCount_;
+            const int64_t logicalTaskIdx = taskIdx / vBlockCount_;
+            vBlockOffset_ = vBlockIdx * V_;
+            const int64_t seqIdx = logicalTaskIdx / headWindowNum_;
+            const int64_t headWindowIdx = logicalTaskIdx - seqIdx * headWindowNum_;
             const int64_t hvBase = headWindowIdx * headsPerTask_;
             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
             const int64_t taskRound = (taskIdx - coreIdx) / blockNum;
@@ -253,7 +258,8 @@ public:
                             stateBuf_[curStatePingPong_], StateWorkspaceFloatOffset(workspaceBase, rowOffset), elems);
                         AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
-                        CopyOutFp32Rows(dhGm_, stateFp32, dhBase + rowOffset * V_, elems);
+                        CopyOutFp32StridedRows(dhGm_, stateFp32, dhBase + rowOffset * VStride_,
+                                               static_cast<uint32_t>(curRows), static_cast<uint32_t>(V_), VStride_);
                         if constexpr (USE_GK == 0) {
                             const int64_t lastRow = chunkInfo.chunkLen - 1;
                             const int64_t lastLane = lastRow - (lastRow / BRCB_GROUP_ROWS) * BRCB_GROUP_ROWS;
@@ -380,16 +386,17 @@ public:
                             }
                             AscendC::PipeBarrier<PIPE_V>();
                         }
-                        const uint32_t dvIdx = CopyInRows(dvGm_, qInputBuf_[curQInputPingPong_],
-                                                          Dv2Offset(chunkInfo.bIdx, hv, token),
-                                                          static_cast<uint32_t>(curRows * V_));
+                        const uint32_t dvIdx = CopyInStridedRows(dvGm_, qInputBuf_[curQInputPingPong_],
+                                                                 Dv2Offset(chunkInfo.bIdx, hv, token),
+                                                                 static_cast<uint32_t>(curRows),
+                                                                 static_cast<uint32_t>(V_), VStride_);
                         AscendC::LocalTensor<float> dvFp32 = qFp32Buf_.template Get<float>();
                         CastInputRows(dvFp32, qInputBuf_[dvIdx], static_cast<uint32_t>(curRows * V_), dvIdx);
                         AscendC::PipeBarrier<PIPE_V>();
                         AscendC::Add(outFp32, outFp32, dvFp32, static_cast<uint32_t>(curRows * V_));
                         AscendC::PipeBarrier<PIPE_V>();
-                        CopyOutFp32Rows(dv2Gm_, outFp32, Dv2Offset(chunkInfo.bIdx, hv, token),
-                                        static_cast<uint32_t>(curRows * V_));
+                        CopyOutFp32StridedRows(dv2Gm_, outFp32, Dv2Offset(chunkInfo.bIdx, hv, token),
+                                               static_cast<uint32_t>(curRows), static_cast<uint32_t>(V_), VStride_);
                     }
                     Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecToCubeFlag_);
                 }
@@ -463,7 +470,8 @@ public:
                             stateBuf_[curStatePingPong_], StateWorkspaceFloatOffset(workspaceBase, rowOffset), elems);
                         AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
-                        CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
+                        CopyOutFp32StridedRows(dh0Gm_, stateFp32, dh0Base + rowOffset * VStride_,
+                                               static_cast<uint32_t>(curRows), static_cast<uint32_t>(V_), VStride_);
                         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
                         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
                     }
@@ -538,6 +546,24 @@ private:
         return inputIdx;
     }
 
+    // Read `rows` rows of `rowElems` elements from GM whose row stride is
+    // `rowStride` (used when the physical V dimension is split into blocks).
+    template <typename CopyType>
+    __aicore__ inline uint32_t CopyInStridedRows(AscendC::GlobalTensor<CopyType> &inputTensor,
+                                                 AscendC::LocalTensor<CopyType> dstTensor, int64_t inputOffset,
+                                                 uint32_t rows, uint32_t rowElems, int64_t rowStride)
+    {
+        const uint32_t inputIdx = curQInputPingPong_;
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
+        for (uint32_t r = 0; r < rows; ++r) {
+            AscendC::DataCopy(dstTensor[r * rowElems],
+                              inputTensor[inputOffset + static_cast<int64_t>(r) * rowStride], rowElems);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputIdx]);
+        curQInputPingPong_ ^= 1U;
+        return inputIdx;
+    }
+
     __aicore__ inline void CastInputRows(AscendC::LocalTensor<float> dstTensor, AscendC::LocalTensor<DT> srcTensor,
                                          uint32_t elements, uint32_t inputIdx)
     {
@@ -589,6 +615,25 @@ private:
         curOutputPingPong_ ^= 1U;
     }
 
+    // Write `rows` rows of `rowElems` elements to GM whose row stride is
+    // `rowStride` (used when the physical V dimension is split into blocks).
+    __aicore__ inline void CopyOutFp32StridedRows(AscendC::GlobalTensor<DT> &outTensor,
+                                                  AscendC::LocalTensor<float> srcTensor, int64_t outOffset,
+                                                  uint32_t rows, uint32_t rowElems, int64_t rowStride)
+    {
+        const uint32_t outputIdx = curOutputPingPong_;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        AscendC::Cast(outputBuf_[outputIdx], srcTensor, AscendC::RoundMode::CAST_RINT, rows * rowElems);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        for (uint32_t r = 0; r < rows; ++r) {
+            AscendC::DataCopy(outTensor[outOffset + static_cast<int64_t>(r) * rowStride],
+                              outputBuf_[outputIdx][r * rowElems], rowElems);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        curOutputPingPong_ ^= 1U;
+    }
+
     __aicore__ inline uint32_t CopyInStateRows(AscendC::LocalTensor<float> dstTensor, int64_t inputOffset,
                                                uint32_t elements)
     {
@@ -618,12 +663,12 @@ private:
 
     __aicore__ inline int64_t Dv2Offset(int64_t b, int64_t hv, int64_t token) const
     {
-        return ((b * HV_ + hv) * T_ + token) * V_;
+        return ((b * HV_ + hv) * T_ + token) * VStride_ + vBlockOffset_;
     }
 
     __aicore__ inline int64_t DhOffset(int64_t b, int64_t hv, int64_t chunkIdx) const
     {
-        return ((b * HV_ + hv) * totalChunkNum_ + chunkIdx) * K_ * V_;
+        return ((b * HV_ + hv) * totalChunkNum_ + chunkIdx) * K_ * VStride_ + vBlockOffset_;
     }
 
     __aicore__ inline int64_t WorkspaceBase(int64_t coreIdx, int64_t workspaceSlot) const
@@ -695,6 +740,9 @@ private:
     int64_t T_ = 0;
     int64_t K_ = 0;
     int64_t V_ = 0;
+    int64_t VStride_ = 0;
+    int64_t vBlockCount_ = 1;
+    int64_t vBlockOffset_ = 0;
     int64_t HRatio_ = 0;
     int64_t chunkSize_ = 0;
     int64_t vecRow_ = 8;

@@ -111,10 +111,11 @@ aclnnStatus aclnnChunkBwdDqkwg(
 - `v`、`dox`、`dv` 的形状必须为 `[B, HV, T, V]`。  
 - `g` 的形状必须为 `[B, HV, T]`。  
 - `h`、`dh` 的形状必须为 `[B, HV, numChunks, K, V]`。  
-- 当前实现要求 `K = 128`。  
-- 当前实现要求 `V = 128` 或 `256`。  
+- 支持两种 K/V 组合：
+  - `K = 128`、`V = 128` 或 `256`（通用路径，支持 GVA）；
+  - `K = 256`、`V = 512`（当前仅支持 `HV == HK` 非 GVA 场景，且 `chunkSize = 64`）。
 - `HV`必须为`HK`的整数倍。
-- `chunkSize` 当前仅支持 `64` 或 `128`。  
+- `chunkSize` 当前支持 `64` 或 `128`；`K=256/V=512` 仅支持 `64`。
 - 当启用变长模式时，`cuSeqlensOptional` 和 `chunkIndicesOptional` 用于描述变长分块；同时当前实现仅支持 `B = 1`。  
 - 当前实现要求 `w` 和 `gGamma` 传空指针，否则 tiling 阶段会直接报错。  
 
@@ -145,9 +146,9 @@ aclnnStatus aclnnChunkBwdDqkwg(
 
 额外限制：
 
-- `K = 128`
-- `V ∈ {128, 256}`
-- `chunkSize ∈ {64, 128}`
+- K/V 组合：`K = 128` 且 `V ∈ {128, 256}`，或 `K = 256` 且 `V = 512`
+- `K = 256/V = 512` 当前要求 `HV == HK`（非 GVA）且 `chunkSize = 64`
+- `chunkSize ∈ {64, 128}`（`K = 256/V = 512` 仅支持 `64`）
 
 ---
 
