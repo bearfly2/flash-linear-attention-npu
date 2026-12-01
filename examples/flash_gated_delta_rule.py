@@ -991,26 +991,122 @@ def flash_chunk_gated_delta_rule_bwd(
         transpose_state_layout=False,
     )
     dh0 = None
+    if os.environ.get("FLA_DEBUG_BWD", "0") == "1":
+        for _name, _t in (("h", h), ("dh", dh), ("v_new", v_new), ("dv_local", dv), ("do", do)):
+            _xf = _t.detach().float()
+            print(
+                "BWD_STAT %s mean=%.6g absmean=%.6g max=%.6g finite=%s"
+                % (_name, _xf.mean().item(), _xf.abs().mean().item(), _xf.abs().max().item(),
+                   bool(torch.isfinite(_xf).all().item())),
+                flush=True,
+            )
 
-    dq, dk, dw, dg = ascendc_chunk_bwd_dqkwg(
-        q,
-        k,
-        v_new,
-        g,
-        h,
-        do,
-        dh,
-        dv,
-        chunk_size,
-        cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
-        w=None,
-        g_gamma=None,
-        scale=scale,
-        use_exp2=False,
-        transpose_state_layout=False,
-    )
+    if (
+        q.shape[-1] == 256
+        and v.shape[-1] == 512
+        and (q.shape[1] != v.shape[1] or chunk_size != 64)
+    ):
+        # K=256/V=512 GVA and chunk_size=128 are not yet covered by the
+        # AscendC path, so they continue to use the MindSpeed fallback.
+        # The default non-GVA chunk=64 path uses the AscendC implementation below.
+        from mindspeed_mm.fsdp.models.qwen3_5.triton.chunk_o import (
+            chunk_bwd_dqkwg as _mindspeed_chunk_bwd_dqkwg,
+        )
 
+        _dqkwg_q = q.transpose(1, 2).contiguous()
+        _dqkwg_k = k.transpose(1, 2).contiguous()
+        _dqkwg_v = v_new.transpose(1, 2).contiguous()
+        _dqkwg_do = do.transpose(1, 2).contiguous()
+        _dqkwg_h = h.transpose(1, 2).contiguous()
+        _dqkwg_dh = dh.transpose(1, 2).contiguous()
+        _dqkwg_g = g.transpose(1, 2).contiguous()
+        _dqkwg_dv = dv.transpose(1, 2).contiguous()
+        _dqkwg_w = w.transpose(1, 2).contiguous()
+        # Triton-NPU's auto block mapping (TRITON_ALL_BLOCKS_PARALLEL=1, set at
+        # module import for the large Triton fallbacks) can select a cached
+        # binary of this kernel that leaves ~52% of ``dg`` unwritten.  The
+        # MindSpeed dqkwg kernel must use the normal blocking path; otherwise
+        # the unwritten part of dg exposes stale device memory and the loss
+        # explodes after the first optimizer step.
+        _tabp = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
+        os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "0"
+        try:
+            dq, dk, dw, dg = _mindspeed_chunk_bwd_dqkwg(
+                _dqkwg_q,
+                _dqkwg_k,
+                _dqkwg_v,
+                _dqkwg_do,
+                _dqkwg_h,
+                _dqkwg_dh,
+                g=_dqkwg_g,
+                dv=_dqkwg_dv,
+                w=_dqkwg_w,
+                cu_seqlens=cu_seqlens_list,
+                chunk_size=chunk_size,
+                scale=scale,
+            )
+        finally:
+            if _tabp is None:
+                os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
+            else:
+                os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = _tabp
+        dq = dq.transpose(1, 2).contiguous()
+        dk = dk.transpose(1, 2).contiguous()
+        dw = dw.transpose(1, 2).contiguous()
+        dg = dg.transpose(1, 2).contiguous()
+        if os.environ.get("FLA_DEBUG_DG_SPLIT", "0") == "1":
+            _dg_bt = dg.detach().float().mean(dim=(1, 2))
+            _dg_abs_bt = dg.detach().float().abs().mean(dim=(1, 2))
+            print("DG_PER_BATCH mean " + ",".join("%.6g" % v for v in _dg_bt.cpu().tolist()), flush=True)
+            print("DG_PER_BATCH absmean " + ",".join("%.6g" % v for v in _dg_abs_bt.cpu().tolist()), flush=True)
+    else:
+        dq, dk, dw, dg = ascendc_chunk_bwd_dqkwg(
+            q,
+            k,
+            v_new,
+            g,
+            h,
+            do,
+            dh,
+            dv,
+            chunk_size,
+            cu_seqlens=cu_seqlens_list,
+            chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+            w=None,
+            g_gamma=None,
+            scale=scale,
+            use_exp2=False,
+            transpose_state_layout=False,
+        )
+
+    if os.environ.get("FLA_DEBUG_DQKWG", "0") == "1":
+        for _name, _t in (("dq", dq), ("dk_pre", dk), ("dw", dw), ("dg_pre", dg)):
+            _xf = _t.detach().float()
+            print(
+                "DQKWG_STAT %s finite=%s absmax=%.6g absmean=%.6g nan_frac=%.6g"
+                % (
+                    _name,
+                    bool(torch.isfinite(_xf).all().item()),
+                    _xf.abs().max().item(),
+                    _xf.abs().mean().item(),
+                    torch.isnan(_xf).float().mean().item(),
+                ),
+                flush=True,
+            )
+        if not bool(torch.isfinite(dq.detach().float()).all().item()):
+            _dq = dq.detach().float()  # [B, H, T, K]
+            _nan = torch.isnan(_dq)
+            _B, _H, _T, _K = _dq.shape
+            _chunk = 64
+            _per_chunk = [
+                _nan[:, :, c * _chunk:min((c + 1) * _chunk, _T), :].sum().item()
+                for c in range((_T + _chunk - 1) // _chunk)
+            ]
+            _per_head = _nan.sum(dim=(0, 2, 3)).cpu().tolist()
+            _per_kblk = _nan.sum(dim=(0, 1, 2)).reshape(-1, 64).sum(dim=-1).cpu().tolist()
+            _per_batch = _nan.sum(dim=(1, 2, 3)).cpu().tolist()
+            print("DQ_NAN_MAP per_chunk=%s per_head=%s per_kblk=%s per_batch=%s"
+                  % (_per_chunk, _per_head, _per_kblk, _per_batch), flush=True)
     dA = ascendc_prepare_wy_repr_bwd_da(
         k,
         v,
@@ -1040,12 +1136,29 @@ def flash_chunk_gated_delta_rule_bwd(
 
     dg2 = dg2.transpose(1, 2).contiguous()
     dg = dg.transpose(1, 2).contiguous()
+    if os.environ.get("FLA_DEBUG_DG_SPLIT", "0") == "1":
+        print("DG_SHAPES dqkwg=%s dg2=%s" % (tuple(dg.shape), tuple(dg2.shape)), flush=True)
+        for _name, _t in (("dqkwg", dg), ("full", dg2)):
+            _xf = _t.detach().float()
+            print(
+                "DG_SPLIT %s max=%.6g mean=%.6g finite=%s"
+                % (_name, _xf.abs().max().item(), _xf.abs().mean().item(), bool(torch.isfinite(_xf).all().item())),
+                flush=True,
+            )
     dk.add_(dk2)
     dg.add_(dg2)
     if dg.dtype != torch.float32:
         raise ValueError(f"dg current type is {dg.dtype}, should be float32")
 
     db = db.transpose(1, 2).contiguous()
+    if os.environ.get("FLA_DEBUG_BWD", "0") == "1":
+        _xf = dg.detach().float()
+        print(
+            "DG_PRECUMSUM absmean=%.6g max=%.6g finite=%s"
+            % (_xf.abs().mean().item(), _xf.abs().max().item(),
+               bool(torch.isfinite(_xf).all().item())),
+            flush=True,
+        )
     dg = chunk_local_cumsum_bwd_auto(
         dg,
         cu_seqlens=cu_seqlens,
@@ -1083,6 +1196,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             k, k_rstd = l2norm_fwd(k)
         else:
             q_rstd, k_rstd = None, None
+        ctx.g_raw = g
 
         g, o, A, final_state = flash_chunk_gated_delta_rule_fwd(
             q=q,
@@ -1119,6 +1233,42 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: Optional[torch.Tensor]):
         q, k, v, g, beta, A = ctx.saved_tensors
+        if os.environ.get("FLA_DEBUG_BWD", "0") == "1":
+            for _name, _t in (("do_in", do),):
+                _xf = _t.detach().float()
+                print(
+                    "FUNC_BWD_IN %s absmean=%.6g max=%.6g finite=%s"
+                    % (_name, _xf.abs().mean().item(), _xf.abs().max().item(),
+                       bool(torch.isfinite(_xf).all().item())),
+                    flush=True,
+                )
+            _gf = g.detach().float()
+            _af = A.detach().float()
+            print(
+                "FUNC_BWD_TENSORS g_shape=%s g_dtype=%s g_absmean=%.6g g_min=%.6g g_max=%.6g g_finite=%s "
+                "A_absmean=%.6g A_max=%.6g A_finite=%s"
+                % (tuple(g.shape), g.dtype, _gf.abs().mean().item(), _gf.min().item(), _gf.max().item(),
+                   bool(torch.isfinite(_gf).all().item()),
+                   _af.abs().mean().item(), _af.abs().max().item(),
+                   bool(torch.isfinite(_af).all().item())),
+                flush=True,
+            )
+            if getattr(ctx, "g_raw", None) is not None:
+                _gr = ctx.g_raw.detach().float()
+                _B, _T, _H = _gr.shape
+                _cs = 64
+                _nt = (_T + _cs - 1) // _cs
+                _gp = torch.nn.functional.pad(_gr, (0, 0, 0, _nt * _cs - _T))
+                _gcs = _gp.reshape(_B, _nt, _cs, _H).cumsum(dim=2).reshape(_B, _nt * _cs, _H)[:, :_T]
+                _diff = (_gf - _gcs).abs()
+                print(
+                    "FUNC_BWD_G_CHECK raw_absmean=%.6g gcs_absmean=%.6g diff_max=%.6g diff_mean=%.6g cosine=%.8g"
+                    % (_gr.abs().mean().item(), _gcs.abs().mean().item(), _diff.max().item(),
+                       _diff.mean().item(),
+                       torch.nn.functional.cosine_similarity(
+                           _gf.reshape(-1), _gcs.reshape(-1), dim=0).item()),
+                    flush=True,
+                )
         dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
             q=q,
             k=k,
@@ -1136,9 +1286,46 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices_list=ctx.chunk_indices_list,
             chunk_size=ctx.chunk_size,
         )
+        if os.environ.get("FLA_DEBUG_BWD", "0") == "1":
+            for _name, _t in (("dq_out", dq), ("dk_out", dk), ("dv_out", dv),
+                              ("dg_out", dg), ("db_out", db)):
+                _xf = _t.detach().float()
+                print(
+                    "FUNC_BWD_OUT %s absmean=%.6g max=%.6g finite=%s"
+                    % (_name, _xf.abs().mean().item(), _xf.abs().max().item(),
+                       bool(torch.isfinite(_xf).all().item())),
+                    flush=True,
+                )
+        if os.environ.get("FLA_SANITIZE_GRADS", "0") == "1":
+            dq = torch.nan_to_num(dq.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dq.dtype)
+            dk = torch.nan_to_num(dk.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dk.dtype)
+            dv = torch.nan_to_num(dv.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dv.dtype)
+            dg = torch.nan_to_num(dg.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dg.dtype)
+            db = torch.nan_to_num(db.float(), nan=0.0, posinf=0.0, neginf=0.0).to(db.dtype)
+        if os.environ.get("FLA_DEBUG_DQKWG", "0") == "1":
+            for _name, _t in (("dq_ret", dq), ("dk_ret", dk), ("dv_ret", dv),
+                              ("dg_ret", dg), ("db_ret", db)):
+                _xf = _t.detach().float()
+                print(
+                    "RET_STAT %s finite=%s absmax=%.6g nan_frac=%.6g"
+                    % (_name, bool(torch.isfinite(_xf).all().item()),
+                       _xf.abs().max().item(), torch.isnan(_xf).float().mean().item()),
+                    flush=True,
+                )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, ctx.q_rstd, dq)
             dk = l2norm_bwd(k, ctx.k_rstd, dk)
+            if os.environ.get("FLA_DEBUG_DQKWG", "0") == "1":
+                for _name, _t in (("dq_post_l2norm", dq), ("dk_post_l2norm", dk)):
+                    _xf = _t.detach().float()
+                    print(
+                        "POST_L2NORM %s finite=%s absmax=%.6g nan_frac=%.6g inf_frac=%.6g"
+                        % (_name, bool(torch.isfinite(_xf).all().item()),
+                           _xf.abs().max().item(),
+                           torch.isnan(_xf).float().mean().item(),
+                           torch.isinf(_xf).float().mean().item()),
+                        flush=True,
+                    )
         return (
             dq.to(q),
             dk.to(k),
