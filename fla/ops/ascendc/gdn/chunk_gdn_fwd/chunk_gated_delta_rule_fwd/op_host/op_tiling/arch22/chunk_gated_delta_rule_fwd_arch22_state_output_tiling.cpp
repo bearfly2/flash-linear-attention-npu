@@ -38,12 +38,15 @@ constexpr int64_t DIM_HEAD = 1;
 constexpr int64_t DIM_TOKEN = 2;
 constexpr int64_t DIM_CHANNEL = 3;
 constexpr int64_t SUPPORTED_K = 128;
+constexpr int64_t SUPPORTED_K256 = 256;
 constexpr int64_t SUPPORTED_V128 = 128;
 constexpr int64_t SUPPORTED_V256 = 256;
+constexpr int64_t SUPPORTED_V512 = 512;
 constexpr int64_t CHUNK_64 = 64;
 constexpr int64_t CHUNK_128 = 128;
 constexpr uint32_t TILING_KEY_V128 = 1;
 constexpr uint32_t TILING_KEY_V256 = 2;
+constexpr uint32_t TILING_KEY_K256_V512 = 3;
 constexpr size_t TILING_ALIGNMENT = 8;
 constexpr size_t WORKSPACE_ALIGNMENT = 512;
 constexpr size_t WORKSPACE_RESERVE = 16 * 1024 * 1024;
@@ -181,9 +184,12 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(gert::TilingConte
     OP_CHECK_IF(vNumHead % kNumHead != 0,
                 OP_LOGE(context->GetNodeName(), "vNumHead must be divisible by kNumHead."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(kHeadDim != SUPPORTED_K ||
-                    (vHeadDim != SUPPORTED_V128 && vHeadDim != SUPPORTED_V256),
-                OP_LOGE(context->GetNodeName(), "Phase 5 fused path supports K=128 and V=128/256."),
+    const bool supportedPhase5Shape =
+        (kHeadDim == SUPPORTED_K && (vHeadDim == SUPPORTED_V128 || vHeadDim == SUPPORTED_V256)) ||
+        (kHeadDim == SUPPORTED_K256 && vHeadDim == SUPPORTED_V512);
+    OP_CHECK_IF(!supportedPhase5Shape,
+                OP_LOGE(context->GetNodeName(),
+                        "Phase 5 fused path supports (K,V)=(128,128/256) or (256,512)."),
                 return ge::GRAPH_FAILED);
 
     const auto *attrs = context->GetAttrs();
@@ -373,7 +379,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(gert::TilingConte
                 return ge::GRAPH_FAILED);
     rawTiling->SetDataSize(rawTilingSize);
 
-    context->SetTilingKey(vHeadDim > SUPPORTED_V128 ? TILING_KEY_V256 : TILING_KEY_V128);
+    context->SetTilingKey(kHeadDim == SUPPORTED_K256
+                              ? TILING_KEY_K256_V512
+                              : (vHeadDim > SUPPORTED_V128 ? TILING_KEY_V256 : TILING_KEY_V128));
     context->SetBlockDim(hBlockDim);
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);

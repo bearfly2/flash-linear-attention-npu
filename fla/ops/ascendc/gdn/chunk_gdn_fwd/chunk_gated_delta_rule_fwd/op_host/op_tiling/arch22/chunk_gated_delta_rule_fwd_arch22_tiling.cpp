@@ -38,12 +38,15 @@ constexpr size_t ATTR_OUTPUT_FINAL_STATE = 0;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
 
 constexpr int64_t SUPPORTED_K_DIM = 128;
+constexpr int64_t SUPPORTED_K_DIM_256 = 256;
 constexpr int64_t SUPPORTED_V_DIM_128 = 128;
 constexpr int64_t SUPPORTED_V_DIM_256 = 256;
+constexpr int64_t SUPPORTED_V_DIM_512 = 512;
 constexpr int64_t CHUNK_64 = 64;
 constexpr int64_t CHUNK_128 = 128;
 constexpr uint32_t TILING_KEY_V128 = 1;
 constexpr uint32_t TILING_KEY_V256 = 2;
+constexpr uint32_t TILING_KEY_K256_V512 = 3;
 constexpr uint64_t WORKSPACE_ALIGNMENT = 512;
 constexpr uint64_t TILING_ALIGNMENT = 8;
 constexpr uint64_t FP32_BLOCK_ELEMS = 8;
@@ -169,12 +172,16 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     const bool hasCu = cuDesc != nullptr && cuShape != nullptr;
     const bool hasChunks = chunkDesc != nullptr && chunkShape != nullptr;
     const bool isVarlen = hasCu || hasChunks;
+    const bool supportedShape =
+        (kDim == SUPPORTED_K_DIM &&
+         (vDim == SUPPORTED_V_DIM_128 || vDim == SUPPORTED_V_DIM_256)) ||
+        (kDim == SUPPORTED_K_DIM_256 && vDim == SUPPORTED_V_DIM_512);
     OP_CHECK_IF((!isFp16 && !isBf16) ||
-                    batch <= 0 || heads <= 0 || tokens <= 0 || kDim != SUPPORTED_K_DIM ||
-                    (vDim != SUPPORTED_V_DIM_128 && vDim != SUPPORTED_V_DIM_256) ||
+                    batch <= 0 || heads <= 0 || tokens <= 0 || !supportedShape ||
                     valueHeads <= 0 || (valueHeads % heads) != 0,
                 OP_LOGE(context->GetNodeName(),
-                        "Phase 6 requires positive B/Hk/T, Hk divides Hv, K=128, and V=128/256; dense T may be arbitrary."),
+                        "Phase 6 requires positive B/Hk/T, Hk divides Hv, and (K,V)=(128,128/256) or (256,512); "
+                        "dense T may be arbitrary."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!IsShape(kShape, {batch, heads, tokens, kDim}),
                 OP_LOGE(context->GetNodeName(), "Phase 6 requires k to match q in [B,H,T,K]."),
@@ -236,7 +243,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     abc.Hv = static_cast<uint64_t>(valueHeads);
     abc.hvPerHk = static_cast<uint64_t>(valueHeads / heads);
     abc.T = static_cast<uint64_t>(tokens);
-    abc.K = SUPPORTED_K_DIM;
+    abc.K = static_cast<uint64_t>(kDim);
     abc.BT = static_cast<uint64_t>(*chunkSize);
     abc.NT = isVarlen ? varlenChunks : CeilDiv(abc.T, abc.BT);
     // ABC produces one KKT/solve tile per value head. K is shared by the
@@ -313,7 +320,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                 OP_LOGE(context->GetNodeName(), "Serialize Phase 6 ABC trailer failed."),
                 return ge::GRAPH_FAILED);
     rawTiling->SetDataSize(rawTilingSize);
-    context->SetTilingKey(vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128);
+    context->SetTilingKey(kDim == SUPPORTED_K_DIM_256
+                              ? TILING_KEY_K256_V512
+                              : (vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128));
     context->SetScheduleMode(1);
     OP_LOGD(context->GetNodeName(),
             "Phase 6 tiling: B=%ld, Hk=%ld, Hv=%ld, T=%ld, K=%ld, V=%ld, blocks=%lu, tasks=%lu, suffix=%zu, total=%zu.",

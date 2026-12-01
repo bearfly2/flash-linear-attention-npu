@@ -51,8 +51,10 @@ static constexpr size_t ATTR_LOGICAL_V_DIM_IDX = 7;
 
 static constexpr uint32_t TILING_KEY_V128 = 1;
 static constexpr uint32_t TILING_KEY_V256 = 2;
+static constexpr uint32_t TILING_KEY_K256 = 3;
 static constexpr int64_t V_DIM_128 = 128;
 static constexpr int64_t V_DIM_256 = 256;
+static constexpr int64_t V_DIM_512 = 512;
 
 static void ChunkGatedDeltaRuleFwdHTilingDataPrint(gert::TilingContext *context, ChunkGatedDeltaRuleFwdHTilingData &tiling)
 {
@@ -137,9 +139,11 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
                 tilingCtx.vNumHead, tilingCtx.kNumHead);
         return ge::GRAPH_FAILED;
     }
-    if (tilingCtx.vHeadDim > V_DIM_256) {
-        OP_LOGE(context->GetNodeName(), "Check u shape failed, vHeadDim should be <= %ld, but get %ld.",
-                V_DIM_256, tilingCtx.vHeadDim);
+    if (tilingCtx.vHeadDim != V_DIM_128 && tilingCtx.vHeadDim != V_DIM_256 &&
+        tilingCtx.vHeadDim != V_DIM_512) {
+        OP_LOGE(context->GetNodeName(),
+                "Check u shape failed, vHeadDim should be %ld, %ld or %ld, but get %ld.",
+                V_DIM_128, V_DIM_256, V_DIM_512, tilingCtx.vHeadDim);
         return ge::GRAPH_FAILED;
     }
 
@@ -149,7 +153,12 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     ChunkGatedDeltaRuleFwdHTilingProcessor processor(tilingCtx);
     processor.Process(plainTiling, blockDim, workspaceSize);
 
-    uint32_t tilingKey = plainTiling.vHeadDim > V_DIM_128 ? TILING_KEY_V256 : TILING_KEY_V128;
+    uint32_t tilingKey;
+    if (plainTiling.kHeadDim == V_DIM_256) {
+        tilingKey = TILING_KEY_K256;
+    } else {
+        tilingKey = plainTiling.vHeadDim > V_DIM_128 ? TILING_KEY_V256 : TILING_KEY_V128;
+    }
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %u (vHeadDim=%ld)", tilingKey, plainTiling.vHeadDim);
 

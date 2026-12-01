@@ -47,6 +47,13 @@ struct GDNFwdHTileShapes256 {
     using L0TileShape = tla::Shape<_128, _256, _64>;
 };
 
+// K=256 keeps the value tile at 128 columns but needs a 256-row M tile for
+// the state update (h = k^T @ v_work has M = kHeadDim).
+struct GDNFwdHTileShapesK256 {
+    using L1TileShape = tla::Shape<_256, _128, _128>;
+    using L0TileShape = tla::Shape<_256, _128, _64>;
+};
+
 template <bool KGated, bool ScalarGated, bool UseExp2>
 struct GDNFwdHGateTag {
     static constexpr bool value = KGated;

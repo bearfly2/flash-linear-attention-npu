@@ -33,7 +33,9 @@ extern "C" {
 
 namespace {
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_DIM = 128;
+constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_K256 = 256;
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_V256 = 256;
+constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_V512 = 512;
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 = 64;
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128 = 128;
 
@@ -393,11 +395,14 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
                ACLNN_ERR_PARAM_INVALID, "B/H/T dimensions must be positive.");
     CHECK_COND(info.hv % info.hq == 0, ACLNN_ERR_PARAM_INVALID,
                "Phase 6 GVA requires Hv divisible by Hk.");
-    CHECK_COND(info.kDim == CHUNK_GATED_DELTA_RULE_FWD_DIM &&
-                   (info.vDim == CHUNK_GATED_DELTA_RULE_FWD_DIM ||
-                    info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256),
-               ACLNN_ERR_PARAM_INVALID,
-               "The Phase 6 composite GDN core supports K=128 and V=128/256.");
+    const bool supportedCoreShape =
+        (info.kDim == CHUNK_GATED_DELTA_RULE_FWD_DIM &&
+         (info.vDim == CHUNK_GATED_DELTA_RULE_FWD_DIM ||
+          info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256)) ||
+        (info.kDim == CHUNK_GATED_DELTA_RULE_FWD_K256 &&
+         info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V512);
+    CHECK_COND(supportedCoreShape, ACLNN_ERR_PARAM_INVALID,
+               "The Phase 6 composite GDN core supports (K,V)=(128,128/256) or (256,512).");
     if (params.gCumsumOutOptional != nullptr) {
         CHECK_COND(ShapeEqual(params.gCumsumOutOptional->GetViewShape(), params.g->GetViewShape()),
                    ACLNN_ERR_PARAM_INVALID, "gCumsumOutOptional shape must match g.");

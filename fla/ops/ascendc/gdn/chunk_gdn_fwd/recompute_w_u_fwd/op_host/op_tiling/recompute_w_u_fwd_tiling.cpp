@@ -89,7 +89,9 @@ ge::graphStatus Tiling4RecomputeWUFwd(gert::TilingContext *context)
     RecomputeWUFwdTilingProcessor processor(ctx, *tiling);
     OP_CHECK_IF(processor.Process() != ge::GRAPH_SUCCESS, , return ge::GRAPH_FAILED);
 
-    if (tiling->V == RECOMPUTE_W_U_FWD_V_DIM_256) {
+    if (tiling->V == RECOMPUTE_W_U_FWD_V_DIM_512) {
+        context->SetTilingKey(3);
+    } else if (tiling->V == RECOMPUTE_W_U_FWD_V_DIM_256 || tiling->K > RECOMPUTE_W_U_FWD_V_DIM_128) {
         context->SetTilingKey(2);
     } else {
         context->SetTilingKey(1);

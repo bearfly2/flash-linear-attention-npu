@@ -30,6 +30,7 @@ namespace optiling {
 
 static constexpr int64_t RECOMPUTE_W_U_FWD_V_DIM_128 = 128;
 static constexpr int64_t RECOMPUTE_W_U_FWD_V_DIM_256 = 256;
+static constexpr int64_t RECOMPUTE_W_U_FWD_V_DIM_512 = 512;
 
 static constexpr size_t RECOMPUTE_W_U_FWD_INPUT_K_IDX = 0;
 static constexpr size_t RECOMPUTE_W_U_FWD_INPUT_V_IDX = 1;
@@ -323,10 +324,12 @@ public:
         tiling_.T = T;
         tiling_.K = K;
         tiling_.V = V;
-        OP_CHECK_IF(V != RECOMPUTE_W_U_FWD_V_DIM_128 && V != RECOMPUTE_W_U_FWD_V_DIM_256,
+        OP_CHECK_IF(V != RECOMPUTE_W_U_FWD_V_DIM_128 && V != RECOMPUTE_W_U_FWD_V_DIM_256 &&
+                        V != RECOMPUTE_W_U_FWD_V_DIM_512,
                     OP_LOGE(ctx_.nodeName,
-                            "Check value dim V failed: only %ld or %ld is supported, but get %ld.",
-                            RECOMPUTE_W_U_FWD_V_DIM_128, RECOMPUTE_W_U_FWD_V_DIM_256, V),
+                            "Check value dim V failed: only %ld, %ld or %ld is supported, but get %ld.",
+                            RECOMPUTE_W_U_FWD_V_DIM_128, RECOMPUTE_W_U_FWD_V_DIM_256,
+                            RECOMPUTE_W_U_FWD_V_DIM_512, V),
                     return ge::GRAPH_FAILED);
         chunkSize = static_cast<int64_t>(ctx_.chunkSize);
         OP_CHECK_IF(chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_64 && chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_128,

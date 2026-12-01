@@ -25,7 +25,7 @@
 namespace NsChunkKktCube {
 using namespace AscendC;
 
-template <typename T>
+template <typename T, uint32_t K_DIM_T = 128>
 class ChunkKktCube {
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
     using ArchTag = Catlass::Arch::Ascend950;
@@ -47,7 +47,7 @@ class ChunkKktCube {
     using ElementAccumulator = typename TileCopy::ElementAccumulator;
 
     static constexpr uint32_t MAX_BT = 128;
-    static constexpr uint32_t K_DIM = 128;
+    static constexpr uint32_t K_DIM = K_DIM_T;
     static constexpr auto L1A_LAYOUT =
         tla::MakeLayout<T, LayoutTagL1A>(tla::Int<MAX_BT>{}, tla::Int<K_DIM>{});
     static constexpr auto L1B_LAYOUT =

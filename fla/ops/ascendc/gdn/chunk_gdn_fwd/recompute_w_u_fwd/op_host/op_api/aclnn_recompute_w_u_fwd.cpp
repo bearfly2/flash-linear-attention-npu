@@ -110,8 +110,9 @@ static aclnnStatus CheckShape(RecomputeWUFwdParams params)
                uOutShape.GetDim(3) == V, ACLNN_ERR_PARAM_INVALID, "uOut must be [B, HV, T, V].");
     CHECK_COND(params.chunkSize == 64 || params.chunkSize == 128, ACLNN_ERR_PARAM_INVALID,
                "chunkSize must be 64 or 128.");
-    CHECK_COND(K == 128, ACLNN_ERR_PARAM_INVALID, "K must be 128.");
-    CHECK_COND(V == 128 || V == 256, ACLNN_ERR_PARAM_INVALID, "V must be 128 or 256.");
+    CHECK_COND(K == 128 || K == 256, ACLNN_ERR_PARAM_INVALID, "K must be 128 or 256.");
+    CHECK_COND(V == 128 || V == 256 || V == 512, ACLNN_ERR_PARAM_INVALID,
+               "V must be 128, 256 or 512.");
     return ACLNN_SUCCESS;
 }
 

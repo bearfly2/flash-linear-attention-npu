@@ -100,11 +100,6 @@ __aicore__ void inline RecomputeWUFwdVectorProcess<kType, betaType, kFlattenHead
     const RecomputeWUFwdTilingData &tiling, AscendC::TPipe *pipe_)
 {
     pipe = pipe_;
-    workSpaceTensor.SetGlobalBuffer((__gm__ kType *)workspace);
-    kTensor.SetGlobalBuffer((__gm__ kType *)k);
-    vTensor.SetGlobalBuffer((__gm__ kType *)v);
-    betaTensor.SetGlobalBuffer((__gm__ betaType *)beta);
-    gTensor.SetGlobalBuffer((__gm__ betaType *)g);
 
     B = tiling.B;
     T = tiling.T;
@@ -117,6 +112,15 @@ __aicore__ void inline RecomputeWUFwdVectorProcess<kType, betaType, kFlattenHead
     chunkNum = tiling.chunkNum;
     vbVecRow = tiling.vbVecRow;
     kbgExpVecRow = tiling.kbgExpVecRow;
+
+    // Give the address checker the real GM extents. Without explicit lengths
+    // every store beyond the default 384 KiB annotation window is reported as
+    // out of bounds even though it stays inside the op workspace.
+    workSpaceTensor.SetGlobalBuffer((__gm__ kType *)workspace, B * Hv * T * V);
+    kTensor.SetGlobalBuffer((__gm__ kType *)k, B * Hk * T * K);
+    vTensor.SetGlobalBuffer((__gm__ kType *)v, B * Hv * T * V);
+    betaTensor.SetGlobalBuffer((__gm__ betaType *)beta, B * Hv * T);
+    gTensor.SetGlobalBuffer((__gm__ betaType *)g, B * Hv * T);
     return;
 }
 

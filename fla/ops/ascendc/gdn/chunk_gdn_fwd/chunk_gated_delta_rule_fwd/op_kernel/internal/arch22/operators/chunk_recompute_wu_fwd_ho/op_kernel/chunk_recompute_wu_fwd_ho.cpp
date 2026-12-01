@@ -319,7 +319,8 @@ __aicore__ inline void RunFused(
     CopyRecomputeTiling(&trailer->recompute, recomputeTiling);
 
     if (trailer->qDataType == 1) {
-        if (trailer->recompute.V == 256) {
+        // V=512 uses the 256-wide tile shape; the kernel walks N in tileN blocks.
+        if (trailer->recompute.V >= 256) {
             DispatchRecompute<bfloat16_t, float, 256>(
                 k, v, beta, A, g, cuSeqlens, chunkIndices, w, u,
                 userWorkspace + trailer->recomputeWorkspaceOffset, &recomputeTiling);
@@ -328,7 +329,7 @@ __aicore__ inline void RunFused(
                 k, v, beta, A, g, cuSeqlens, chunkIndices, w, u,
                 userWorkspace + trailer->recomputeWorkspaceOffset, &recomputeTiling);
         }
-    } else if (trailer->recompute.V == 256) {
+    } else if (trailer->recompute.V >= 256) {
         DispatchRecompute<half, float, 256>(
             k, v, beta, A, g, cuSeqlens, chunkIndices, w, u,
             userWorkspace + trailer->recomputeWorkspaceOffset, &recomputeTiling);

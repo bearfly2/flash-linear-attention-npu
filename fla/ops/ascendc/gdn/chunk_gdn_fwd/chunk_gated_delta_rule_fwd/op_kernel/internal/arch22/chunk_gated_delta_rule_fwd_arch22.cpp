@@ -212,7 +212,7 @@ __aicore__ inline void WritePublicCumsumRows(
     }
 }
 
-template <typename InputT, typename TileShapes>
+template <typename InputT, typename TileShapes, uint32_t KDim>
 __aicore__ inline void RunPhase6(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR rawG, GM_ADDR gk,
     GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR o,
@@ -238,7 +238,7 @@ __aicore__ inline void RunPhase6(
         solveWorkspaceBase + coreGroup * abc.solveWorkspacePerCoreBytes;
 
     if ASCEND_IS_AIC {
-        NsChunkKktCube::ChunkKktCube<InputT> kktCube;
+        NsChunkKktCube::ChunkKktCube<InputT, KDim> kktCube;
         kktCube.Process(k, cuSeqlens, chunkIndices, scoreWorkspace, &abc);
         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SCORE_READY_FLAG);
     }
@@ -297,7 +297,8 @@ __aicore__ inline void RunPhase6(
     GM_ADDR vNew = userWorkspace + phase5->vNewIntermediateOffset;
     RecomputeWUFwdTilingData recomputeTiling{};
     CopyRecomputeTiling(&phase5->recompute, recomputeTiling);
-    if (phase5->recompute.V == 256) {
+    if (phase5->recompute.V >= 256) {
+        // V=512 uses the 256-wide tile shape; RecomputeWUFwd walks N in tileN blocks.
         DispatchRecompute<InputT, float, 256, true>(
             k, v, beta, A, gCumsumBht, cuSeqlens, chunkIndices, w, u,
             userWorkspace + phase5->recomputeWorkspaceOffset, &recomputeTiling);
@@ -343,12 +344,18 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     REGISTER_TILING_DEFAULT(GDN::Arch22ChunkGatedDeltaRuleFwdTrailer);
     if (TILING_KEY_IS(1)) {
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
-        GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
+        GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
     } else if (TILING_KEY_IS(2)) {
         KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
-        GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
+        GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 128>(
+            q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
+            o, final_state, g_cumsum_bth, A, workspace, tiling);
+    } else if (TILING_KEY_IS(3)) {
+        // K=256 / V=512 prototype: 256-wide KKT L1 staging, V-blocked FwdH/FwdO.
+        KERNEL_TASK_TYPE(3, KERNEL_TYPE_MIX_AIC_1_2);
+        GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapesK256, 256>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
     }

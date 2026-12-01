@@ -2360,10 +2360,17 @@ def npu_chunk_gated_delta_rule_fwd(
         )
     if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4:
         raise RuntimeError("npu_chunk_gated_delta_rule_fwd: q, k and v must be rank-4 tensors.")
-    if q_shape[3] != 128 or k_shape[3] != 128:
-        raise RuntimeError("npu_chunk_gated_delta_rule_fwd: the composite implementation requires K=128.")
-    if v_shape[3] not in (128, 256):
-        raise RuntimeError("npu_chunk_gated_delta_rule_fwd: Phase 6 requires V=128 or V=256.")
+    if q_shape[3] not in (128, 256) or k_shape[3] != q_shape[3]:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: the composite implementation requires K=128 or K=256."
+        )
+    if not (
+        (q_shape[3] == 128 and v_shape[3] in (128, 256))
+        or (q_shape[3] == 256 and v_shape[3] == 512)
+    ):
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: Phase 6 requires (K,V)=(128,128/256) or (256,512)."
+        )
     if q_shape != k_shape:
         raise RuntimeError("npu_chunk_gated_delta_rule_fwd: q and k must have identical shapes.")
     if layout in ("BSND", "TND"):

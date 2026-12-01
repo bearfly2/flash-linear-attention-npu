@@ -48,6 +48,7 @@ struct BlockSchedulerGdnFwdO {
     uint32_t tokenBatch;
     uint32_t numChunks{0};
     uint32_t vBlockSize{128};
+    uint32_t vBlockCount{1};
 
     uint32_t taskIdx;
     uint32_t cubeCoreIdx;
@@ -118,8 +119,12 @@ struct BlockSchedulerGdnFwdO {
 
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
-        vBlockSize = vHeadDim;
-        taskNum = shapeBatch * numChunks * vNumHead;
+        // FwdH already caps a value-state task at 128 columns. FwdO keeps a
+        // wider 256-column tile when possible, and splits V=512 into two
+        // independent V blocks so the L0C accumulator never exceeds 128 KiB.
+        vBlockSize = vHeadDim < 256u ? vHeadDim : 256u;
+        vBlockCount = CeilDiv(vHeadDim, vBlockSize);
+        taskNum = shapeBatch * numChunks * vNumHead * vBlockCount;
         headGroups = vNumHead / kNumHead;
         chunkPipeline = enableChunkPipeline;
         taskAffinity = enableTaskAffinity;
@@ -209,17 +214,21 @@ struct BlockSchedulerGdnFwdO {
             }
         }
 
-        shapeBatchIdx = curTaskIdx / (numChunks * vNumHead);
-        chunkIdx = (curTaskIdx - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
-        vHeadIdx = curTaskIdx % vNumHead;
+        // V-block is the outermost task axis, matching FwdH's task order.
+        const uint32_t logicalTaskNum = shapeBatch * numChunks * vNumHead;
+        const uint32_t vBlockIdx = curTaskIdx / logicalTaskNum;
+        const uint32_t logicalTaskIdx = curTaskIdx % logicalTaskNum;
+        shapeBatchIdx = logicalTaskIdx / (numChunks * vNumHead);
+        chunkIdx = (logicalTaskIdx - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
+        vHeadIdx = logicalTaskIdx % vNumHead;
         kHeadIdx = vHeadIdx / headGroups;
         tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
         batchChunkIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx + 1) : chunkIdx;
         batchChunkStartIdx = chunkIdx - batchChunkIdx;
         tokenOffset = isVariedLen ? gmSeqlen.GetValue(tokenBatchIdx) : 0;
         batchTokens = isVariedLen ? (gmSeqlen.GetValue(tokenBatchIdx + 1) - tokenOffset) : seqlen;
-        uint32_t vBlockOffset = 0;
-        uint32_t vBlockDim = vBlockSize;
+        uint32_t vBlockOffset = vBlockIdx * vBlockSize;
+        uint32_t vBlockDim = vBlockSize < (vHeadDim - vBlockOffset) ? vBlockSize : (vHeadDim - vBlockOffset);
         const int64_t tokenStart = static_cast<int64_t>(tokenOffset) +
                                    static_cast<int64_t>(batchChunkIdx) * chunkSize;
         const int64_t qkRowOffset = (static_cast<int64_t>(shapeBatchIdx) * kNumHead + kHeadIdx) * seqlen +

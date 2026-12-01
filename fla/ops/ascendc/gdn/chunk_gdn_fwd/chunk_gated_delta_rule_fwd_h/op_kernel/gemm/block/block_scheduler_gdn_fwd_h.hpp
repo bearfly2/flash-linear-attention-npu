@@ -69,6 +69,7 @@ struct GDNFwdHStream {
     uint32_t batchIdx;
     uint32_t chunkIdx{0};
     uint32_t vHeadIdx;
+    uint32_t vBlockIdx{0};
     uint32_t kHeadIdx;
     uint32_t shapeBatchIdx;
     uint32_t tokenBatchIdx;
@@ -96,6 +97,7 @@ struct BlockSchedulerGdnFwdH {
     uint32_t vHeadDim;
     uint32_t chunkSize;
     uint32_t vBlockSize{128};
+    uint32_t vBlockNum{1};
     uint32_t isVariedLen;
     uint32_t shapeBatch;
     uint32_t tokenBatch;
@@ -208,8 +210,16 @@ struct BlockSchedulerGdnFwdH {
 
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
-        vBlockSize = vHeadDim;
-        taskNum = batch * vNumHead;
+        // K=256 uses a 256-row M tile in the state update, while V=256/512
+        // need at most a 128-column N tile.  Split the value dimension into
+        // independent blocks for that case; the per-task global-memory
+        // offsets below carry the block offset.  The legacy K=128/V<=256 path
+        // keeps its original single-block mapping.
+        vBlockSize = (kHeadDim == 256 || vHeadDim > 256)
+                         ? static_cast<uint32_t>(128)
+                         : vHeadDim;
+        vBlockNum = (vHeadDim + vBlockSize - 1) / vBlockSize;
+        taskNum = vBlockNum * batch * vNumHead;
         headGroups = vNumHead / kNumHead;
         // A short final chunk can retire one AIV subcore before its partner. Keep one task stream
         // per core until the two-stream protocol has a reverse credit for that asymmetric tail.
@@ -263,8 +273,11 @@ struct BlockSchedulerGdnFwdH {
 
     CATLASS_DEVICE
     void InitNewStream(GDNFwdHStream& newStream) {
-        newStream.batchIdx = taskIdx / vNumHead;
-        newStream.vHeadIdx = taskIdx % vNumHead;
+        const uint32_t tasksPerVBlock = batch * vNumHead;
+        const uint32_t logicalTask = taskIdx % tasksPerVBlock;
+        newStream.vBlockIdx = taskIdx / tasksPerVBlock;
+        newStream.batchIdx = logicalTask / vNumHead;
+        newStream.vHeadIdx = logicalTask % vNumHead;
         newStream.kHeadIdx = newStream.vHeadIdx / headGroups;
         newStream.shapeBatchIdx = isVariedLen ? 0 : newStream.batchIdx;
         newStream.tokenBatchIdx = isVariedLen ? newStream.batchIdx : 0;
@@ -304,8 +317,8 @@ struct BlockSchedulerGdnFwdH {
 
         offset.isInitialState = stream.chunkIdx == 0;
         offset.isFinalState = stream.chunkIdx == (stream.batchChunks - 1);
-        uint32_t vBlockOffset = 0;
-        uint32_t vBlockDim = vBlockSize;
+        uint32_t vBlockOffset = stream.vBlockIdx * vBlockSize;
+        uint32_t vBlockDim = Min(vBlockSize, vHeadDim - vBlockOffset);
         offset.initialStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
         offset.finalStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
         offset.hSrcOffset = (stream.shapeBatchIdx * vNumHead * totalChunks + stream.vHeadIdx * totalChunks + stream.chunkOffset + stream.chunkIdx) * kHeadDim * vHeadDim + vBlockOffset;

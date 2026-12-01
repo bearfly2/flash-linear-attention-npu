@@ -284,7 +284,10 @@ public:
         gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
 
         chunkPipelineEnabled = CanRunChunkPipeline();
-        taskAffinityEnabled = kChunkPipeline && !chunkPipelineEnabled && (isVariedLen == 0);
+        // Task affinity maps one O task per (batch, chunk, head); it only holds
+        // while each head has a single V block.
+        taskAffinityEnabled = kChunkPipeline && !chunkPipelineEnabled && (isVariedLen == 0) &&
+                              vHeadDim <= 256;
         if (chunkPipelineEnabled) {
             gmPipelineSync.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(v + PipelineVNewBytes()));
         }
