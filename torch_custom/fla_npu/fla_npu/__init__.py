@@ -239,7 +239,16 @@ __all__ = [
     "load_ascendc_extension",
     "load_ascendc_opapi_libraries",
     "load_legacy_torch_ops",
+    "flash_gated_delta_rule",
 ]
+
+
+def __getattr__(name):
+    if name == "flash_gated_delta_rule":
+        from .gdn import flash_gated_delta_rule
+
+        return flash_gated_delta_rule
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _warn_if_embedded_opp_not_preconfigured()

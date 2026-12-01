@@ -16,6 +16,24 @@ from fla_npu.ops.ascendc import chunk_fwd_o
 
 默认路径通过 Python `ctypes` 直调当前 `fla_npu` 包内 OPP 的 `libcust_opapi.so`，不依赖 PyTorch dispatcher 注册，也不会默认编译或加载 `torch_npu` 自定义扩展。旧的 `torch.ops.npu.*` / `torch_npu.ops.*` 兼容路径仍可做，但只作为迁移期可选能力，不推荐新增代码使用，也不会默认使能。
 
+## GDN 完整训练入口
+
+`examples/flash_gated_delta_rule.py` 中的 GDN autograd 封装已经打包为
+`fla_npu.gdn`，可以直接使用，不需要源码树中的 `examples` 目录：
+
+```python
+from fla_npu.gdn import flash_gated_delta_rule
+
+out, final_state = flash_gated_delta_rule(
+    q, k, v, g, beta,
+    use_qk_l2norm_in_kernel=True,
+    chunk_size=64,
+)
+```
+
+输入布局为 `q/k/v: [B, H, T, D]`、`g/beta: [B, T, H]`，返回 `o: [B, T, H, V]`。
+`fla_npu.gdn` 也导出 `flash_chunk_gated_delta_rule_fwd` / `flash_chunk_gated_delta_rule_bwd` 等底层入口。
+
 ## 导入契约
 
 `import fla_npu` 会定位 OPP 并加载 `libcust_opapi.so`。**导入 / 构建前请先 source CANN 的 `set_env.sh`**（默认路径为 `/usr/local/Ascend/ascend-toolkit/set_env.sh`；自定义安装路径时替换为实际路径下对应的 `set_env.sh`）；CANN 环境未初始化、OPP 不完整或动态库加载失败时，import 会直接报错：

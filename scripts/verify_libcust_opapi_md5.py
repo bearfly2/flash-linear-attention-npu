@@ -49,6 +49,7 @@ from pathlib import Path
 # side can be located through the installed package directory.
 PYTHON_WRAPPER_MODULES = (
     "__init__.py",
+    "gdn.py",
     "ops/ascendc/__init__.py",
     "ops/ascendc/_aclnn_ctypes.py",
     "ops/ascendc/_runtime.py",
